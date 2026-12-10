@@ -8,7 +8,3 @@ binding = "DB"
 database_name = "commonfund-ledger"
 database_id = "46ffdd00-fab4-4bd3-9533-0b91d427e2fd"
 migrations_dir = "migrations"
-
-[[r2_buckets]]
-binding = "BILLS"
-bucket_name = "commonfund-bills"
