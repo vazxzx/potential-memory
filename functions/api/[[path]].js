@@ -359,10 +359,26 @@ async function readSheet(source) {
   return output;
 }
 
+async function readSheetTitle(source) {
+  const url = "https://docs.google.com/spreadsheets/d/" + encodeURIComponent(source.sheet_id) + "/edit?gid=" + encodeURIComponent(source.gid);
+  const response = await fetch(url, { redirect: "follow" });
+  if (!response.ok) return "";
+  const html = (await response.text()).slice(0, 200000);
+  const match = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  if (!match) return "";
+  const title = match[1].replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/\s*-\s*Google Sheets\s*$/i, "").trim();
+  return !title || /^(google sheets|sign in|google drive)$/i.test(title) ? "" : title.slice(0, 100);
+}
+
 async function syncSource(db, source) {
   try {
-    const rows = await readSheet(source);
+    const titlePromise = /^(?:Council response sheet|Google Sheet(?: \d+)?)$/i.test(String(source.name || "")) ? readSheetTitle(source).catch(() => "") : Promise.resolve("");
+    const [rows, sheetTitle] = await Promise.all([readSheet(source), titlePromise]);
     const stamp = now();
+    if (sheetTitle && sheetTitle !== source.name) {
+      await db.prepare("UPDATE sources SET name=? WHERE id=?").bind(sheetTitle, source.id).run();
+      source.name = sheetTitle;
+    }
     for (const row of rows) {
       await db.prepare("INSERT INTO contributions (id, source_id, source_row_key, origin, name, amount_cents, date, purpose, verified, created_at, updated_at) VALUES (?, ?, ?, 'sheet', ?, ?, ?, '', 0, ?, ?) ON CONFLICT(source_id, source_row_key) DO UPDATE SET name=excluded.name, amount_cents=excluded.amount_cents, date=excluded.date, updated_at=excluded.updated_at")
         .bind(row.id, source.id, row.row_key, row.name, row.amount_cents, row.date, stamp, stamp).run();
@@ -378,7 +394,7 @@ async function syncSource(db, source) {
 async function bootstrap(env) {
   const [sources, contributions, expenses, drive] = await Promise.all([
     env.DB.prepare("SELECT id, name, url, last_synced, sync_error FROM sources WHERE active=1 ORDER BY created_at").all(),
-    env.DB.prepare("SELECT c.id, c.origin, c.name, c.amount_cents, c.date, c.purpose, c.verified, c.created_at, s.name AS source_name FROM contributions c LEFT JOIN sources s ON s.id=c.source_id WHERE c.removed=0 ORDER BY c.date DESC, c.created_at DESC").all(),
+    env.DB.prepare("SELECT c.id, c.origin, c.name, c.amount_cents, c.date, c.purpose, c.verified, c.declined, c.created_at, s.name AS source_name FROM contributions c LEFT JOIN sources s ON s.id=c.source_id WHERE c.removed=0 ORDER BY c.date DESC, c.created_at DESC").all(),
     env.DB.prepare("SELECT expense_no, id, date, description, department, required_amount_cents, paid_amount_cents, bill_url, bill_drive_file_id, bill_name, bill_type, created_at, updated_at FROM expenses ORDER BY date DESC, created_at DESC").all(),
     driveConfig(env.DB)
   ]);
@@ -451,9 +467,15 @@ async function route(request, env) {
   }
   if (parts.length === 2 && parts[0] === "contributions" && method === "PATCH") {
     const body = await bodyJson(request), id = decodeURIComponent(parts[1]);
-    const contribution = await env.DB.prepare("SELECT origin FROM contributions WHERE id=?").bind(id).first();
+    const contribution = await env.DB.prepare("SELECT origin, verified, declined, removed FROM contributions WHERE id=?").bind(id).first();
     if (!contribution) return fail("Contribution not found.", 404);
     if (contribution.origin !== "sheet") return fail("Only imported sheet contributions need bank confirmation.", 409);
+    if (Object.prototype.hasOwnProperty.call(body, "declined")) {
+      if (Number(contribution.verified) === 1 || Number(contribution.removed) === 1) return fail("Only pending imported contributions can be declined or restored.", 409);
+      await env.DB.prepare("UPDATE contributions SET declined=?, removed=0, updated_at=? WHERE id=?").bind(body.declined === true ? 1 : 0, now(), id).run();
+      return json({ ok: true, declined: body.declined === true });
+    }
+    if (Number(contribution.declined) === 1 || Number(contribution.removed) === 1) return fail("Restore this contribution before confirming it.", 409);
     await env.DB.prepare("UPDATE contributions SET verified=?, updated_at=? WHERE id=?").bind(body.verified === true ? 1 : 0, now(), id).run();
     return json({ ok: true, verified: body.verified === true ? 1 : 0 });
   }

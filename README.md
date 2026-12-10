@@ -10,6 +10,8 @@ A mobile-friendly dashboard with shared contribution records, bank confirmation 
 - **Total Contributors:** confirmed contribution entries (each payment entry counts once).
 - **Expense Register:** date, description, department, required amount, paid amount, automatic Pending/Paid status, and a private Google Drive bill image.
 - **Contributors:** approved and pending contributions from connected sheets, plus manually entered records. Entries can be removed; removed sheet entries remain hidden after later syncs.
+- **Year filters:** imported contributors can be filtered by the year in the connected spreadsheet title. Manually entered records appear only in the unfiltered list.
+- **Declined payments:** declined pending entries stay listed separately and can be restored to contribution review.
 
 Sheet rows marked `Paid` are imported as awaiting bank confirmation. Use **Review contributions** after checking the incoming credit in the council bank statement. Manually added contributions count immediately; enter them after confirming receipt. This app does not query Google Pay or verify UPI transaction IDs.
 
