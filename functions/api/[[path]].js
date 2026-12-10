@@ -1,8 +1,11 @@
-let accessKeys = { keys: null, expires: 0 };
+const SESSION_COOKIE = "council_session";
+const SESSION_TTL_SECONDS = 12 * 60 * 60;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 10;
 
-const json = (data, status = 200) => new Response(JSON.stringify(data), {
+const json = (data, status = 200, extraHeaders = {}) => new Response(JSON.stringify(data), {
   status,
-  headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
+  headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...extraHeaders }
 });
 const fail = (message, status = 400) => json({ error: message }, status);
 const now = () => new Date().toISOString();
@@ -14,35 +17,93 @@ function decodeBase64Url(value) {
   return Uint8Array.from(raw, c => c.charCodeAt(0));
 }
 
-async function getAccessKeys(issuer) {
-  if (accessKeys.keys && accessKeys.expires > Date.now()) return accessKeys.keys;
-  const response = await fetch(issuer + "/cdn-cgi/access/certs", { cf: { cacheTtl: 300 } });
-  if (!response.ok) throw new Error("Could not retrieve sign-in verification keys.");
-  const data = await response.json();
-  accessKeys = { keys: data.keys || [], expires: Date.now() + 5 * 60 * 1000 };
-  return accessKeys.keys;
+function encodeBase64Url(bytes) {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+async function sessionKey(env) {
+  const secret = String(env.COUNCIL_SESSION_SECRET || "");
+  if (secret.length < 32) throw new Error("Council password sign-in is not configured.");
+  return crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+}
+
+async function signSession(env, payload) {
+  const signature = await crypto.subtle.sign("HMAC", await sessionKey(env), new TextEncoder().encode(payload));
+  return encodeBase64Url(new Uint8Array(signature));
+}
+
+function cookieValue(request, name) {
+  const prefix = name + "=";
+  const cookie = (request.headers.get("cookie") || "").split(";").map(value => value.trim()).find(value => value.startsWith(prefix));
+  return cookie ? cookie.slice(prefix.length) : "";
+}
+
+async function hasSession(request, env) {
+  if (env.LOCAL_DEV === "true") return true;
+  const token = cookieValue(request, SESSION_COOKIE), parts = token.split(".");
+  if (parts.length !== 2) return false;
+  try {
+    const valid = await crypto.subtle.verify("HMAC", await sessionKey(env), decodeBase64Url(parts[1]), new TextEncoder().encode(parts[0]));
+    if (!valid) return false;
+    const payload = new TextDecoder().decode(decodeBase64Url(parts[0]));
+    const expiry = Number(payload.split(".")[0]);
+    return Number.isSafeInteger(expiry) && expiry > Math.floor(Date.now() / 1000);
+  } catch { return false; }
+}
+
+async function loginIpKey(request, env) {
+  const key = await sessionKey(env);
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const digest = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode("login-ip:" + ip));
+  return encodeBase64Url(new Uint8Array(digest));
+}
+
+async function authenticate(request, env, parts) {
+  const method = request.method.toUpperCase();
+  if (parts.length === 2 && parts[1] === "session" && method === "GET") {
+    return json({ authenticated: await hasSession(request, env) });
+  }
+  if (parts.length === 2 && parts[1] === "logout" && method === "POST") {
+    return json({ authenticated: false }, 200, { "set-cookie": SESSION_COOKIE + "=; Path=/api; Max-Age=0; HttpOnly; Secure; SameSite=Strict" });
+  }
+  if (parts.length !== 2 || parts[1] !== "login" || method !== "POST") return fail("API route not found.", 404);
+  if (env.LOCAL_DEV === "true") return json({ authenticated: true });
+  if (!env.COUNCIL_PASSWORD || !env.COUNCIL_SESSION_SECRET) return fail("Council password sign-in is not configured.", 503);
+
+  const ipKey = await loginIpKey(request, env), timestamp = Date.now();
+  const attempts = await env.DB.prepare("SELECT failures, window_started_at, blocked_until FROM login_attempts WHERE ip_key=?").bind(ipKey).first();
+  if (attempts && Number(attempts.blocked_until) > timestamp) {
+    return fail("Too many incorrect passwords. Try again in a few minutes.", 429);
+  }
+
+  const body = await bodyJson(request), supplied = String(body.password || "");
+  const expectedBytes = new TextEncoder().encode(String(env.COUNCIL_PASSWORD));
+  const suppliedBytes = new TextEncoder().encode(supplied);
+  let mismatch = expectedBytes.length ^ suppliedBytes.length;
+  for (let i = 0; i < Math.max(expectedBytes.length, suppliedBytes.length); i++) mismatch |= (expectedBytes[i] || 0) ^ (suppliedBytes[i] || 0);
+  if (mismatch !== 0) {
+    const freshWindow = !attempts || timestamp - Number(attempts.window_started_at) >= LOGIN_WINDOW_MS;
+    const failures = freshWindow ? 1 : Number(attempts.failures) + 1;
+    const windowStartedAt = freshWindow ? timestamp : Number(attempts.window_started_at);
+    const blockedUntil = failures >= LOGIN_MAX_FAILURES ? timestamp + LOGIN_WINDOW_MS : 0;
+    await env.DB.prepare("INSERT INTO login_attempts (ip_key, failures, window_started_at, blocked_until) VALUES (?, ?, ?, ?) ON CONFLICT(ip_key) DO UPDATE SET failures=excluded.failures, window_started_at=excluded.window_started_at, blocked_until=excluded.blocked_until")
+      .bind(ipKey, failures, windowStartedAt, blockedUntil).run();
+    return fail("Incorrect password.", 401);
+  }
+
+  await env.DB.prepare("DELETE FROM login_attempts WHERE ip_key=?").bind(ipKey).run();
+  const expires = Math.floor(timestamp / 1000) + SESSION_TTL_SECONDS;
+  const payload = encodeBase64Url(new TextEncoder().encode(expires + "." + uuid()));
+  const signature = await signSession(env, payload);
+  const cookie = SESSION_COOKIE + "=" + payload + "." + signature + "; Path=/api; Max-Age=" + SESSION_TTL_SECONDS + "; HttpOnly; Secure; SameSite=Strict";
+  return json({ authenticated: true }, 200, { "set-cookie": cookie });
 }
 
 async function requireCouncil(request, env) {
-  if (env.LOCAL_DEV === "true") return { email: "local@localhost" };
-  const team = String(env.CF_ACCESS_TEAM_DOMAIN || "").replace(/^https?:\/\//, "").replace(/\/$/, "");
-  const audience = String(env.CF_ACCESS_AUD || "");
-  const token = request.headers.get("cf-access-jwt-assertion");
-  if (!team || !audience || !token) throw new Error("Council sign-in is required.");
-  const issuer = "https://" + team;
-  const parts = token.split(".");
-  if (parts.length !== 3) throw new Error("Invalid council sign-in token.");
-  const header = JSON.parse(new TextDecoder().decode(decodeBase64Url(parts[0])));
-  const claims = JSON.parse(new TextDecoder().decode(decodeBase64Url(parts[1])));
-  if (header.alg !== "RS256" || claims.iss !== issuer || !Array.isArray(claims.aud) || !claims.aud.includes(audience) || !Number.isFinite(Number(claims.exp)) || Number(claims.exp) <= Date.now() / 1000) {
-    throw new Error("Council sign-in token is not valid for this site.");
-  }
-  const jwk = (await getAccessKeys(issuer)).find(key => key.kid === header.kid);
-  if (!jwk) throw new Error("Could not verify council sign-in token.");
-  const publicKey = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
-  const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", publicKey, decodeBase64Url(parts[2]), new TextEncoder().encode(parts[0] + "." + parts[1]));
-  if (!valid) throw new Error("Council sign-in token signature is invalid.");
-  return { email: String(claims.email || "").toLowerCase() };
+  if (await hasSession(request, env)) return { role: "council" };
+  throw new Error("Council sign-in is required.");
 }
 
 function parseSheetUrl(value) {
@@ -154,7 +215,7 @@ async function bootstrap(env) {
   const [sources, contributions, expenses] = await Promise.all([
     env.DB.prepare("SELECT id, name, url, last_synced, sync_error FROM sources WHERE active=1 ORDER BY created_at").all(),
     env.DB.prepare("SELECT c.id, c.origin, c.name, c.amount_cents, c.date, c.purpose, c.verified, s.name AS source_name FROM contributions c LEFT JOIN sources s ON s.id=c.source_id ORDER BY c.date DESC, c.created_at DESC").all(),
-    env.DB.prepare("SELECT expense_no, id, date, description, department, required_amount_cents, paid_amount_cents, bill_key, bill_name, bill_type, created_at, updated_at FROM expenses ORDER BY date DESC, created_at DESC").all()
+    env.DB.prepare("SELECT expense_no, id, date, description, department, required_amount_cents, paid_amount_cents, bill_url, created_at, updated_at FROM expenses ORDER BY date DESC, created_at DESC").all()
   ]);
   const lastSync = sources.results.reduce((latest, source) => source.last_synced && source.last_synced > latest ? source.last_synced : latest, "");
   const cleanExpenses = expenses.results.map(expense => ({ ...expense, status: expense.paid_amount_cents >= expense.required_amount_cents ? "paid" : "pending" }));
@@ -165,6 +226,18 @@ async function bodyJson(request) {
   try { return await request.json(); } catch { throw new Error("Request body must be valid JSON."); }
 }
 function validDate(value) { return /^\d{4}-\d{2}-\d{2}$/.test(String(value || "")); }
+function validDriveBillUrl(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  let url;
+  try { url = new URL(raw); } catch { throw new Error("Enter a valid Google Drive bill link."); }
+  const filePath = /^\/file\/d\/[A-Za-z0-9_-]+(?:\/|$)/.test(url.pathname);
+  const openLink = url.pathname === "/open" && /^[A-Za-z0-9_-]+$/.test(url.searchParams.get("id") || "");
+  if (url.protocol !== "https:" || url.hostname !== "drive.google.com" || url.username || url.password || (!filePath && !openLink)) {
+    throw new Error("Use a Google Drive file link, such as https://drive.google.com/file/d/â€¦/view.");
+  }
+  return url.toString();
+}
 function safeExpense(row) { return { ...row, status: Number(row.paid_amount_cents) >= Number(row.required_amount_cents) ? "paid" : "pending" }; }
 
 async function route(request, env) {
@@ -219,58 +292,10 @@ async function route(request, env) {
   }
 
   if (parts.length === 1 && parts[0] === "expenses" && method === "POST") {
-    const body = await bodyJson(request), date = String(body.date || ""), description = String(body.description || "").trim().slice(0, 180), department = String(body.department || "").trim().slice(0, 80), required = Number(body.required_amount_cents), paid = Number(body.paid_amount_cents);
-    if (!validDate(date) || !description || !department) return fail("Date, description, and department are required.");
-    if (!Number.isSafeInteger(required) || required <= 0 || !Number.isSafeInteger(paid) || paid < 0) return fail("Enter valid amount required and amount paid values.");
-    const id = uuid(), stamp = now();
-    await env.DB.prepare("INSERT INTO expenses (id, date, description, department, required_amount_cents, paid_amount_cents, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .bind(id, date, description, department, required, paid, stamp, stamp).run();
-    return json({ id }, 201);
-  }
-  if (parts.length === 2 && parts[0] === "expenses" && method === "PUT") {
-    const body = await bodyJson(request), id = decodeURIComponent(parts[1]), date = String(body.date || ""), description = String(body.description || "").trim().slice(0, 180), department = String(body.department || "").trim().slice(0, 80), required = Number(body.required_amount_cents), paid = Number(body.paid_amount_cents);
-    if (!validDate(date) || !description || !department) return fail("Date, description, and department are required.");
-    if (!Number.isSafeInteger(required) || required <= 0 || !Number.isSafeInteger(paid) || paid < 0) return fail("Enter valid amount required and amount paid values.");
-    const result = await env.DB.prepare("UPDATE expenses SET date=?, description=?, department=?, required_amount_cents=?, paid_amount_cents=?, updated_at=? WHERE id=?")
-      .bind(date, description, department, required, paid, now(), id).run();
-    if (!result.meta.changes) return fail("Expense not found.", 404);
-    return json({ id });
-  }
-  if (parts.length === 3 && parts[0] === "expenses" && parts[2] === "bill") {
-    const id = decodeURIComponent(parts[1]);
-    const expense = await env.DB.prepare("SELECT id, bill_key, bill_name, bill_type FROM expenses WHERE id=?").bind(id).first();
-    if (!expense) return fail("Expense not found.", 404);
-    if (method === "POST") {
-      const form = await request.formData(), file = form.get("bill");
-      if (!(file instanceof File) || !["image/jpeg", "image/png", "image/webp"].includes(file.type)) return fail("Upload a JPEG, PNG, or WebP bill image.");
-      if (file.size > 8 * 1024 * 1024) return fail("Bill images must be 8 MB or smaller.");
-      const key = "bills/" + id + "/" + uuid();
-      await env.BILLS.put(key, file.stream(), { httpMetadata: { contentType: file.type } });
-      if (expense.bill_key) await env.BILLS.delete(expense.bill_key);
-      await env.DB.prepare("UPDATE expenses SET bill_key=?, bill_name=?, bill_type=?, updated_at=? WHERE id=?")
-        .bind(key, String(file.name || "bill image").slice(0, 180), file.type, now(), id).run();
-      return json({ ok: true });
-    }
-    if (method === "GET") {
-      if (!expense.bill_key) return fail("No bill image is attached to this expense.", 404);
-      const object = await env.BILLS.get(expense.bill_key);
-      if (!object) return fail("The bill image could not be found.", 404);
-      return new Response(object.body, { headers: { "content-type": expense.bill_type || "application/octet-stream", "content-disposition": "inline; filename*=UTF-8''" + encodeURIComponent(expense.bill_name || "bill"), "cache-control": "private, no-store", "x-content-type-options": "nosniff" } });
-    }
-  }
-  return fail("API route not found.", 404);
-}
-
-export async function onRequest(context) {
-  try {
-    if (["POST", "PUT", "PATCH", "DELETE"].includes(context.request.method.toUpperCase()) && context.request.headers.get("origin") !== new URL(context.request.url).origin) {
-      return fail("Cross-site requests are not allowed.", 403);
-    }
-    await requireCouncil(context.request, context.env);
-    return await route(context.request, context.env);
-  } catch (error) {
-    const message = String(error.message || "Request failed.");
-    const status = /sign-in|token|verify council/i.test(message) ? 401 : 500;
-    return fail(message, status);
-  }
-}
+    const body = await body|÷Í-¢G§²ÚîÆ­yĞÀèÀÀœ¤íÉ•ÑÕÉ¸9Õµ‰•È¹¥Í9…8 ­¤ı•ÍŒ¡Ù…±Õ”¤é¹Ñ½1½…±•…Ñ•MÑÉ¥¹œ •¸µ%8œ±í‘…äèœÈµ‘¥¥Ğœ±µ½¹Ñ èÍ¡½ÉĞœ±å•…Èè¹Õµ•É¥Œô¥ô)™Õ¹Ñ¥½¸Ñ½‘…ä ¥í½¹ÍĞõ¹•Ü…Ñ” ¤íÉ•ÑÕÉ¸¹•Ü…Ñ”¡¹•ÑQ¥µ” ¤µ¹•ÑQ¥µ•é½¹•=™™Í•Ğ ¤¨ØÀÀÀÀ¤¹Ñ½%M=MÑÉ¥¹œ ¤¹Í±¥” À°ÄÀ¥ô)…Íå¹Œ™Õ¹Ñ¥½¸…Á¤¡Á…Ñ ±½ÁÑ¥½¹Ìõíô¥í½¹ÍĞÉ•Ìõ…İ…¥Ğ™•Ñ  œ½…Á¤¼œ­Á…Ñ ±íÉ•‘•¹Ñ¥…±ÌèÍ…µ”µ½É¥¥¸œ°¸¸¹½ÁÑ¥½¹Ì±¡•…‘•ÉÌéì¸¸¸¡½ÁÑ¥½¹Ì¹‰½‘ä¥¹ÍÑ…¹•½˜½Éµ…Ñ„ıíôéì½¹Ñ•¹ĞµQåÁ”œè…ÁÁ±¥…Ñ¥½¸½©Í½¸ô¤°¸¸¸¡½ÁÑ¥½¹Ì¹¡•…‘•ÉÍññíô¥õô¤í±•Ğ‘…Ñ„õíôíÑÉåí‘…Ñ„õ…İ…¥ĞÉ•Ì¹©Í½¸ ¥õ…Ñ¡íõ¥˜ …É•Ì¹½¬¥í¥˜¡É•Ì¹ÍÑ…ÑÕÌôôôĞÀÄ˜˜…Á…Ñ ¹ÍÑ…ÉÑÍ]¥Ñ  …ÕÑ ¼œ¤¥Í¡½İ1½¥¸ e½ÕÈÍ•ÍÍ¥½¸•áÁ¥É•¸M¥¸¥¸……¥¸¸œ¤íÑ¡É½ÜÉÉ½È¡‘…Ñ„¹•ÉÉ½Éñğ I•ÅÕ•ÍĞ™…¥±•€ œ­É•Ì¹ÍÑ…ÑÕÌ¬œ¤¸œ¤¥õÉ•ÑÕÉ¸‘…Ñ…ô)™Õ¹Ñ¥½¸Í¡½İ9½Ñ¥”¡µ•ÍÍ…”¥ì ¹½Ñ¥”œ¤¹Ñ•áÑ½¹Ñ•¹Ğõµ•ÍÍ…”ì ¹½Ñ¥”œ¤¹±…ÍÍ1¥ÍĞ¹…‘ Í¡½Üœ¥ô)™Õ¹Ñ¥½¸±•…É9½Ñ¥” ¥ì ¹½Ñ¥”œ¤¹Ñ•áÑ½¹Ñ•¹Ğôœœì ¹½Ñ¥”œ¤¹±…ÍÍ1¥ÍĞ¹É•µ½Ù” Í¡½Üœ¥ô)™Õ¹Ñ¥½¸Ñ½…ÍĞ¡µ•ÍÍ…”¥í½¹ÍĞĞô Ñ½…ÍĞœ¤íĞ¹Ñ•áÑ½¹Ñ•¹Ğõµ•ÍÍ…”íĞ¹±…ÍÍ1¥ÍĞ¹…‘ Í¡½Üœ¤í±•…ÉQ¥µ•½ÕĞ¡Ñ½…ÍĞ¹Ñ¥µ•È¤íÑ½…ÍĞ¹Ñ¥µ•ÈõÍ•ÑQ¥µ•½ÕĞ  ¤ôùĞ¹±…ÍÍ1¥ÍĞ¹É•µ½Ù” Í¡½Üœ¤°ÌØÀÀ¥ô)™Õ¹Ñ¥½¸Í•Ñ	ÕÍä¡Ù…±Õ”¥íÍÑ…Ñ”¹‰ÕÍäõÙ…±Õ”ì É•™É•Í µ‰Ñ¸œ¤¹‘¥Í…‰±•õÙ…±Õ”ì É•™É•Í µ‰Ñ¸œ¤¹¥¹¹•É!Q50õÙ…±Õ”üœñÍÁ…¸±…ÍÌô‰ÍÁ¥¸ˆûŠìğ½ÍÁ…¸øMå¹¥¹ŸŠ˜œèŸŠì€™¹‰ÍÀíI•™É•Í ô)™Õ¹Ñ¥½¸½¹™¥Éµ• ¥íÉ•ÑÕÉ¸ÍÑ…Ñ”¹½¹ÑÉ¥‰ÕÑ¥½¹Ì¹™¥±Ñ•È¡Œôù9Õµ‰•È¡Œ¹Ù•É¥™¥•¤ôôôÄ¥ô)™Õ¹Ñ¥½¸É•¹‘•ÉMÕµµ…Éä ¥í½¹ÍĞÁ…¥‘½¹ÑÉ¥‰ÕÑ¥½¹Ìõ½¹™¥Éµ• ¤±½±±•Ñ•õÁ…¥‘½¹ÑÉ¥‰ÕÑ¥½¹Ì¹É•‘Õ” ¡¸±Œ¤ôù¸­9Õµ‰•È¡Œ¹…µ½Õ¹Ñ}•¹ÑÍñğÀ¤°À¤±•áÁ•¹Í•ÌõÍÑ…Ñ”¹•áÁ•¹Í•Ì¹É•‘Õ” ¡¸±”¤ôù¸­9Õµ‰•È¡”¹Á…¥‘}…µ½Õ¹Ñ}•¹ÑÍñğÀ¤°À¤±•ÉÉ½ÉÌõÍÑ…Ñ”¹Í½ÕÉ•Ì¹™¥±Ñ•È¡ÌôùÌ¹Íå¹}•ÉÉ½È¤ì Ñ½Ñ…°µ½±±•Ñ•œ¤¹Ñ•áÑ½¹Ñ•¹Ğõµ½¹•å•¹ÑÌ¡½±±•Ñ•¤ì Ñ½Ñ…°µ•áÁ•¹Í•Ìœ¤¹Ñ•áÑ½¹Ñ•¹Ğõµ½¹•å•¹ÑÌ¡•áÁ•¹Í•Ì¤ì ‰…±…¹”œ¤¹Ñ•áÑ½¹Ñ•¹Ğõµ½¹•å•¹ÑÌ¡½±±•Ñ•µ•áÁ•¹Í•Ì¤ì Ñ½Ñ…°µ½¹ÑÉ¥‰ÕÑ½ÉÌœ¤¹Ñ•áÑ½¹Ñ•¹ĞõMÑÉ¥¹œ¡Á…¥‘½¹ÑÉ¥‰ÕÑ¥½¹Ì¹±•¹Ñ ¤í½¹ÍĞÁ•¹‘¥¹œõÍÑ…Ñ”¹½¹ÑÉ¥‰ÕÑ¥½¹Ì¹™¥±Ñ•È¡Œôù9Õµ‰•È¡Œ¹Ù•É¥™¥•¤„ôôÄ¤¹±•¹Ñ ì É•Ù¥•Üµ½Õ¹Ğœ¤¹Ñ•áÑ½¹Ñ•¹ĞõÁ•¹‘¥¹œüœ œ­Á•¹‘¥¹œ¬œ¤œèœœì É•Ù¥•Üµ‰Ñ¸œ¤¹±…ÍÍ1¥ÍĞ¹Ñ½±” ‘…¹•Èœ±Á•¹‘¥¹œøÀ¤ì Í¥‘”µÍÑ…ÑÕÌœ¤¹Ñ•áÑ½¹Ñ•¹ĞõÍÑ…Ñ”¹É•…‘äü½Õ¹¥°±•‘•ÈÉ•…‘äœè½¹¹•Ñ¥¹ŸŠ˜œì Í¥‘”µ‘•Ñ…¥°œ¤¹Ñ•áÑ½¹Ñ•¹ĞõÍÑ…Ñ”¹Í½ÕÉ•Ì¹±•¹Ñ ¬œ…Ñ¥Ù”Í¡••Ğœ¬¡ÍÑ…Ñ”¹Í½ÕÉ•Ì¹±•¹Ñ ôôôÄüœœèÌœ¤¬œƒ
+ÜÍ¡…É•É•½É‘Ìœí½¹ÍĞ‘½Ğô ÍÑ…ÑÕÌµ‘½Ğœ¤í‘½Ğ¹±…ÍÍ9…µ”ôÍÑ…ÑÕÌµ‘½Ğ€œ¬¡ÍÑ…Ñ”¹É•…‘äü¡•ÉÉ½ÉÌ¹±•¹Ñ ü•ÉÈœè½¬œ¤è•ÉÈœ¤ì Íå¹ŒµÑ•áĞœ¤¹Ñ•áÑ½¹Ñ•¹Ğô…ÍÑ…Ñ”¹É•…‘äüM¡…É•±•‘•ÈÕ¹…Ù…¥±…‰±”œé•ÉÉ½ÉÌ¹±•¹Ñ üM¡••ĞÍå¹Œ¹••‘Ì…ÑÑ•¹Ñ¥½¸œéÍÑ…Ñ”¹±…ÍÑMå¹ŒüUÁ‘…Ñ•€œ­¹•Ü…Ñ”¡ÍÑ…Ñ”¹±…ÍÑMå¹Œ¤¹Ñ½1½…±•Q¥µ•MÑÉ¥¹œ¡mt±í¡½ÕÈè¹Õµ•É¥Œœ±µ¥¹ÕÑ”èœÈµ‘¥¥Ğô¤èM¡…É•±•‘•È½¹¹•Ñ•ô)™Õ¹Ñ¥½¸É•¹‘•ÉáÁ•¹Í•Ì ¥í½¹ÍĞÅÕ•Éäô •áÁ•¹Í”µÍ•…É œ¤¹Ù…±Õ”¹ÑÉ¥´ ¤¹Ñ½1½İ•É…Í” ¤±™¥±Ñ•Èô ÍÑ…ÑÕÌµ™¥±Ñ•Èœ¤¹Ù…±Õ”±…±°õl¸¸¹ÍÑ…Ñ”¹•áÁ•¹Í•Ít¹Í½ÉĞ ¡„±ˆ¤ôùMÑÉ¥¹œ¡ˆ¹‘…Ñ”¤¹±½…±•½µÁ…É”¡MÑÉ¥¹œ¡„¹‘…Ñ”¤¥ññMÑÉ¥¹œ¡ˆ¹É•…Ñ•‘}…Ññğœœ¤¹±½…±•½µÁ…É”¡MÑÉ¥¹œ¡„¹É•…Ñ•‘}…Ññğœœ¤¤¤±É½İÌõ…±°¹™¥±Ñ•È¡”ôø¡™¥±Ñ•Èôôô…±°ññ”¹ÍÑ…ÑÕÌôôõ™¥±Ñ•È¤˜˜ …ÅÕ•Éåññm”¹‘•ÍÉ¥ÁÑ¥½¸±”¹‘•Á…ÉÑµ•¹Ñt¹Í½µ”¡àôùMÑÉ¥¹œ¡áñğœœ¤¹Ñ½1½İ•É…Í” ¤¹¥¹±Õ‘•Ì¡ÅÕ•Éä¤¤¤¤ì •áÁ•¹Í”µ½Õ¹Ğœ¤¹Ñ•áÑ½¹Ñ•¹Ğõ…±°¹±•¹Ñ ¬œ•áÁ•¹Í”œ¬¡…±°¹±•¹Ñ ôôôÄüœœèÌœ¤ì ™¥±Ñ•É•µ½Õ¹Ğœ¤¹Ñ•áÑ½¹Ñ•¹ĞõÉ½İÌ¹±•¹Ñ ôôõ…±°¹±•¹Ñ üœœéÉ½İÌ¹±•¹Ñ ¬œÍ¡½İ¸œì É•¥ÍÑ•ÈµÍÕµµ…Éäœ¤¹Ñ•áÑ½¹Ñ•¹ĞõÉ½İÌ¹±•¹Ñ üM¡½İ¥¹œ€œ­É½İÌ¹±•¹Ñ ¬œ½˜€œ­…±°¹±•¹Ñ ¬œ•áÁ•¹Í•Ìƒ
+Ü…µ½Õ¹ÑÌ¥¸%9H¸œèµ½Õ¹ÑÌÍ¡½İ¸¥¸%9H¸œí¥˜ …É½İÌ¹±•¹Ñ ¥ì •áÁ•¹Í”µÉ½½Ğœ¤¹¥¹¹•É!Q50ôœñ‘¥Ø±…ÍÌô‰•µÁÑäˆøñˆøœ¬¡…±°¹±•¹Ñ ü9¼µ…Ñ¡¥¹œ•áÁ•¹Í•Ìœè9¼•áÁ•¹Í•Ìå•Ğœ¤¬œğ½ˆøœ¬¡…±°¹±•¹Ñ üQÉä„‘¥™™•É•¹ĞÍ•…É ½ÈÍÑ…ÑÕÌ¸œè‘…¸•áÁ•¹Í”Ñ¼ÍÑ…ÉĞÑ¡”É•¥ÍÑ•È¸œ¤¬œğ½‘¥ØøœíÉ•ÑÕÉ¹õ½¹ÍĞ¡Ñµ°õÉ½İÌ¹µ…À¡”ôùí½¹ÍĞÁ…¥õ9Õµ‰•È¡”¹Á…¥‘}…µ½Õ¹Ñ}•¹ÑÍñğÀ¤±É•ÅÕ¥É•õ9Õµ‰•È¡”¹É•ÅÕ¥É•‘}…µ½Õ¹Ñ}•¹ÑÍñğÀ¤±ÍÑ…ÑÕÌõÁ…¥øõÉ•ÅÕ¥É•üÁ…¥œèÁ•¹‘¥¹œœíÉ•ÑÕÉ¸€œñÑÈøñÑùa@´œ­MÑÉ¥¹œ¡”¹•áÁ•¹Í•}¹½ñğÀ¤¹Á…‘MÑ…ÉĞ Ì°œÀœ¤¬œğ½ÑøñÑøœ­‘…Ñ•µĞ¡”¹‘…Ñ”¤¬œğ½ÑøñÑøñ‘¥Ø±…ÍÌô‰‘•ÍŒˆøœ­•ÍŒ¡”¹‘•ÍÉ¥ÁÑ¥½¸¤¬œğ½‘¥Øøğ½ÑøñÑøœ­•ÍŒ¡”¹‘•Á…ÉÑµ•¹Ğ¤¬œğ½ÑøñÑ±…ÍÌô‰…µ½Õ¹Ğˆøœ­µ½¹•å•¹ÑÌ¡É•ÅÕ¥É•¤¬œğ½ÑøñÑ±…ÍÌô‰…µ½Õ¹Ğ€œ¬¡Á…¥üÁ…¥œèœœ¤¬œˆøœ­µ½¹•å•¹ÑÌ¡Á…¥¤¬œğ½ÑøñÑøñÍÁ…¸±…ÍÌô‰‰…‘”€œ­ÍÑ…ÑÕÌ¬œˆøœ¬¡ÍÑ…ÑÕÌôôôÁ…¥œüŸŠ^<A…¥œèŸŠ^ÜA•¹‘¥¹œœ¤¬œğ½ÍÁ…¸øğ½ÑøñÑøœ¬¡”¹‰¥±±}ÕÉ°üœñ‰ÕÑÑ½¸±…ÍÌô‰‰¥±°µ‰ÕÑÑ½¸ˆ‘…Ñ„µ…Ñ¥½¸ô‰Ù¥•Üµ‰¥±°ˆ‘…Ñ„µ¥ôˆœ­•ÍŒ¡”¹¥¤¬œˆÑ¥Ñ±”ô‰=Á•¸½½±”É¥Ù”‰¥±°ˆ…É¥„µ±…‰•°ô‰=Á•¸½½±”É¥Ù”‰¥±°ˆûŠZœğ½‰ÕÑÑ½¸øœèœñÍÁ…¸±…ÍÌô‰½Õ¹ĞˆûŠPğ½ÍÁ…¸øœ¤¬œğ½ÑøñÑøñ‰ÕÑÑ½¸±…ÍÌô‰‰Ñ¸ÅÕ¥•Ğˆ‘…Ñ„µ…Ñ¥½¸ô‰•‘¥Ğµ•áÁ•¹Í”ˆ‘…Ñ„µ¥ôˆœ­•ÍŒ¡”¹¥¤¬œˆ…É¥„µ±…‰•°ô‰‘¥Ğ•áÁ•¹Í”ˆù‘¥Ğğ½‰ÕÑÑ½¸øğ½Ñøğ½ÑÈøô¤¹©½¥¸ œœ¤ì •áÁ•¹Í”µÉ½½Ğœ¤¹¥¹¹•É!Q50ôœñ‘¥Ø±…ÍÌô‰Ñ…‰±”µİÉ…ÀˆøñÑ…‰±”±…ÍÌô‰Ñ…‰±”ˆøñÑ¡•…øñÑÈøñÑ ù%ğ½Ñ øñÑ ù…Ñ”ğ½Ñ øñÑ ù•ÍÉ¥ÁÑ¥½¸ğ½Ñ øñÑ ù•Á…ÉÑµ•¹Ğğ½Ñ øñÑ ùµ½Õ¹ĞI•ÅÕ¥É•ğ½Ñ øñÑ ùµ½Õ¹ĞA…¥ğ½Ñ øñÑ ùMÑ…ÑÕÌğ½Ñ øñÑ ù	¥±°ğ½Ñ øñÑ øğ½Ñ øğ½ÑÈøğ½Ñ¡•…øñÑ‰½‘äøœ­¡Ñµ°¬œğ½Ñ‰½‘äøğ½Ñ…‰±”øğ½‘¥Øøô)™Õ¹Ñ¥½¸É•¹‘•È ¥íÉ•¹‘•ÉMÕµµ…Éä ¤íÉ•¹‘•ÉáÁ•¹Í•Ì ¥ô)…Íå¹Œ™Õ¹Ñ¥½¸±½…‘…Ñ„ ¥íÑÉåí½¹ÍĞ‘…Ñ„õ…İ…¥Ğ…Á¤ ‰½½ÑÍÑÉ…Àœ¤íÍÑ…Ñ”¹Í½ÕÉ•Ìõ‘…Ñ„¹Í½ÕÉ•ÍññmtíÍÑ…Ñ”¹½¹ÑÉ¥‰ÕÑ¥½¹Ìõ‘…Ñ„¹½¹ÑÉ¥‰ÕÑ¥½¹ÍññmtíÍÑ…Ñ”¹•áÁ•¹Í•Ìõ‘…Ñ„¹•áÁ•¹Í•ÍññmtíÍÑ…Ñ”¹±…ÍÑMå¹Œõ‘…Ñ„¹±…ÍÑMå¹ñğœœíÍÑ…Ñ”¹É•…‘äõÑÉÕ”í±•…É9½Ñ¥” ¤íÉ•¹‘•È ¥õ…Ñ ¡”¥íÍÑ…Ñ”¹É•…‘äõ™…±Í”íÉ•¹‘•È ¤íÍ¡½İ9½Ñ¥” Q¡”Í¡…É•±•‘•È¥Ì¹½Ğ½¹¹•Ñ•¸½È±½…°ÕÍ”°ÍÑ…ÉĞÑ¡”±½Õ‘™±…É”A…•Ì‘•Ù•±½Áµ•¹ĞÍ•ÉÙ•È…Ì‘•ÍÉ¥‰•¥¸I5¹µ¸½ÈÑ¡”ÁÕ‰±¥Í¡•Í¥Ñ”°¡•¬Ñ¡…Ğ±½Õ‘™±…É”A…•Ì¡…Ì¥ÑÌÄ‰¥¹‘¥¹œ…¹½Õ¹¥°Á…ÍÍİ½ÉÍ¥¸µ¥¸½¹™¥ÕÉ•¸œ¤í½¹Í½±”¹•ÉÉ½È¡”¥õô)…Íå¹Œ™Õ¹Ñ¥½¸É•™É•Í ¡Íå¹ŒõÑÉÕ”¥í¥˜¡ÍÑ…Ñ”¹‰ÕÍä¥É•ÑÕÉ¸íÍ•Ñ	ÕÍä¡ÑÉÕ”¤íÑÉåí¥˜¡Íå¹Œ¥…İ…¥Ğ…Á¤ Íå¹Œœ±íµ•Ñ¡½èA=MPœ±‰½‘äé)M=8¹ÍÑÉ¥¹¥™ä¡íô¥ô¤í½¹ÍĞ‘…Ñ„õ…İ…¥Ğ…Á¤ ‰½½ÑÍÑÉ…Àœ¤íÍÑ…Ñ”¹Í½ÕÉ•Ìõ‘…Ñ„¹Í½ÕÉ•ÍññmtíÍÑ…Ñ”¹½¹ÑÉ¥‰ÕÑ¥½¹Ìõ‘…Ñ„¹½¹ÑÉ¥‰ÕÑ¥½¹ÍññmtíÍÑ…Ñ”¹•áÁ•¹Í•Ìõ‘…Ñ„¹•áÁ•¹Í•ÍññmtíÍÑ…Ñ”¹±…ÍÑMå¹Œõ‘…Ñ„¹±…ÍÑMå¹ññ¹•Ü…Ñ” ¤¹Ñ½%M=MÑÉ¥¹œ ¤íÍÑ…Ñ”¹É•…‘äõÑÉÕ”íÉ•¹‘•È ¤í½¹ÍĞ¥ÍÍÕ”õÍÑ…Ñ”¹Í½ÕÉ•Ì¹™¥¹¡ÌôùÌ¹Íå¹}•ÉÉ½È¤í¥˜¡¥ÍÍÕ”¥Í¡½İ9½Ñ¥”¡¥ÍÍÕ”¹¹…µ”¬œè€œ­¥ÍÍÕ”¹Íå¹}•ÉÉ½È¤í•±Í”±•…É9½Ñ¥” ¤í¥˜¡Íå¹Œ˜˜…¥ÍÍÕ”¥Ñ½…ÍĞ M¡••ÑÌÉ•™É•Í¡•¸%µÁ½ÉÑ•½¹ÑÉ¥‰ÕÑ¥½¹Ì…É”İ…¥Ñ¥¹œ™½È‰…¹¬½¹™¥Éµ…Ñ¥½¸¸œ¥õ…Ñ ¡”¥íÍÑ…Ñ”¹É•…‘äõ™…±Í”íÉ•¹‘•È ¤íÍ¡½İ9½Ñ¥”¡”¹µ•ÍÍ…•ñğ½Õ±¹½ĞÉ•™É•Í Ñ¡”Í¡…É•±•‘•È¸œ¤íÑ½…ÍĞ¡”¹µ•ÍÍ…•ñğI•™É•Í ™…¥±•¸œ¥õ™¥¹…±±åíÍ•Ñ	ÕÍä¡™…±Í”¥õô)™Õ¹Ñ¥½¸½Á•¹5½‘…°¡Ñ¥Ñ±”±‘•ÍÉ¥ÁÑ¥½¸±½¹Ñ•¹Ğ±İ¥‘”õ™…±Í”¥ì µ½‘…°µÉ½½Ğœ¤¹¥¹¹•É!Q50ôœñ‘¥Ø±…ÍÌô‰µ½‘…°µ‰…¬ˆ‘…Ñ„µ…Ñ¥½¸ô‰‰…­‘É½ÀˆøñÍ•Ñ¥½¸±…ÍÌô‰µ½‘…°€œ¬¡İ¥‘”üİ¥‘”œèœœ¤¬œˆÉ½±”ô‰‘¥…±½œˆ…É¥„µµ½‘…°ô‰ÑÉÕ”ˆ…É¥„µ±…‰•°ôˆœ­•ÍŒ¡Ñ¥Ñ±”¤¬œˆøñ‘¥Ø±…ÍÌô‰µ½‘…°µ¡•…ˆøñ‘¥Øøñ Èøœ­•ÍŒ¡Ñ¥Ñ±”¤¬œğ½ ÈøñÀøœ­•ÍŒ¡‘•ÍÉ¥ÁÑ¥½¹ñğœœ¤¬œğ½Àøğ½‘¥Øøñ‰ÕÑÑ½¸±…ÍÌô‰±½Í”ˆ‘…Ñ„µ…Ñ¥½¸ô‰±½Í”ˆ…É¥„µ±…‰•°ô‰±½Í”ˆû\ğ½‰ÕÑÑ½¸øğ½‘¥Øøœ­½¹Ñ•¹Ğ¬œğ½Í•Ñ¥½¸øğ½‘¥Øøô)™Õ¹Ñ¥½¸±½Í•5½‘…° ¥ì µ½‘…°µÉ½½Ğœ¤¹¥¹¹•É!Q50ôœô)™Õ¹Ñ¥½¸½Á•¹áÁ•¹Í•½É´¡•áÁ•¹Í”õ¹Õ±°¥í½¹ÍĞ”õ•áÁ•¹Í•ññíô±•‘¥Ñ¥¹œô„…•áÁ•¹Í”í½¹ÍĞ½¹Ñ•¹Ğôœñ™½É´¥ô‰•áÁ•¹Í”µ™½É´ˆøñ‘¥Ø±…ÍÌô‰™¥•±‘Ìˆøñ‘¥Ø±…ÍÌô‰™¥•±ˆøñ±…‰•°™½Èô‰•áÁ•¹Í”µ‘…Ñ”ˆù…Ñ”ğ½±…‰•°øñ¥¹ÁÕĞ¥ô‰•áÁ•¹Í”µ‘…Ñ”ˆÑåÁ”ô‰‘…Ñ”ˆÙ…±Õ”ôˆœ­•ÍŒ¡”¹‘…Ñ•ññÑ½‘…ä ¤¤¬œˆÉ•ÅÕ¥É•øğ½‘¥Øøñ‘¥Ø±…ÍÌô‰™¥•±ˆøñ±…‰•°™½Èô‰•áÁ•¹Í”µ‘•Á…ÉÑµ•¹Ğˆù•Á…ÉÑµ•¹Ğğ½±…‰•°øñ¥¹ÁÕĞ¥ô‰•áÁ•¹Í”µ‘•Á…ÉÑµ•¹Ğˆµ…á±•¹Ñ ôˆàÀˆÙ…±Õ”ôˆœ­•ÍŒ¡”¹‘•Á…ÉÑµ•¹Ññğœœ¤¬œˆÉ•ÅÕ¥É•Á±…•¡½±‘•Èô‰”¹œ¸1½¥ÍÑ¥Ìˆøğ½‘¥Øøñ‘¥Ø±…ÍÌô‰™¥•±™Õ±°ˆøñ±…‰•°™½Èô‰•áÁ•¹Í”µ‘•ÍÉ¥ÁÑ¥½¸ˆù•ÍÉ¥ÁÑ¥½¸ğ½±…‰•°øñ¥¹ÁÕĞ¥ô‰•áÁ•¹Í”µ‘•ÍÉ¥ÁÑ¥½¸ˆµ…á±•¹Ñ ôˆÄàÀˆÙ…±Õ”ôˆœ­•ÍŒ¡”¹‘•ÍÉ¥ÁÑ¥½¹ñğœœ¤¬œˆÉ•ÅÕ¥É•Á±…•¡½±‘•Èô‰]¡…Ğİ…ÌÁÕÉ¡…Í•üˆøğ½‘¥Øøñ‘¥Ø±…ÍÌô‰™¥•±ˆøñ±…‰•°™½Èô‰•áÁ•¹Í”µÉ•ÅÕ¥É•ˆùµ½Õ¹ĞÉ•ÅÕ¥É•€£Š
+ä¤ğ½±…‰•°øñ¥¹ÁÕĞ¥ô‰•áÁ•¹Í”µÉ•ÅÕ¥É•ˆÑåÁ”ô‰¹Õµ‰•Èˆµ¥¸ôˆÀ¸ÀÄˆÍÑ•ÀôˆÀ¸ÀÄˆÙ…±Õ”ôˆœ¬¡•‘¥Ñ¥¹œü¡9Õµ‰•È¡”¹É•ÅÕ¥É•‘}…µ½Õ¹Ñ}•¹ÑÌ¤¼ÄÀÀ¤èœœ¤¬œˆÉ•ÅÕ¥É•øğ½‘¥Øøñ‘¥Ø±…ÍÌô‰™¥•±ˆøñ±…‰•°™½Èô‰•áÁ•¹Í”µÁ…¥ˆùµ½Õ¹ĞÁ…¥€£Š
+ä¤ğ½±…‰•°øñ¥¹ÁÕĞ¥ô‰•áÁ•¹Í”µÁ…¥ˆÑåÁ”ô‰¹Õµ‰•Èˆµ¥¸ôˆÀˆÍÑ•ÀôˆÀ¸ÀÄˆÙ…±Õ”ôˆœ¬¡•‘¥Ñ¥¹œü¡9Õµ‰•È¡”¹Á…¥‘}…µ½Õ¹Ñ}•¹ÑÌ¤¼ÄÀÀ¤èœÀœ¤¬œˆÉ•ÅÕ¥É•øğ½‘¥Øøñ‘¥Ø±…ÍÌô‰™¥•±™Õ±°ˆøñ±…‰•°™½Èô‰•áÁ•¹Í”µ‰¥±°µÕÉ°ˆù½½±”É¥Ù”‰¥±°±¥¹¬€¡½ÁÑ¥½¹…°¤ğ½±…‰•°øñ¥¹ÁÕĞ¥ô‰•áÁ•¹Í”µ‰¥±°µÕÉ°ˆÑåÁ”ô‰ÕÉ°ˆµ…á±•¹Ñ ôˆÄÀÀÀˆÙ…±Õ”ôˆœ­•ÍŒ¡”¹‰¥±±}ÕÉ±ñğœœ¤¬œˆÁ±…•¡½±‘•Èô‰¡ÑÑÁÌè¼½‘É¥Ù”¹½½±”¹½´½™¥±”½¿Š˜½Ù¥•Üˆøñ‘¥Ø±…ÍÌô‰¡¥¹ĞˆùUÁ±½…Ñ¡”‰¥±°Ñ¼½½±”É¥Ù”°½Áä¥ÑÌÍ¡…É”±¥¹¬°…¹Á…ÍÑ”¥Ğ¡•É”¸½Õ¹¥°µ•µ‰•ÉÌ¹••Á•Éµ¥ÍÍ¥½¸Ñ¼Ù¥•ÜÑ¡”™¥±”¥¸É¥Ù”¸ğ½‘¥Øøğ½‘¥Øøğ½‘¥Øøñ‘¥Ø±…ÍÌô‰µ½‘…°µ…Ñ¥½¹Ìˆøñ‰ÕÑÑ½¸ÑåÁ”ô‰‰ÕÑÑ½¸ˆ±…ÍÌô‰‰Ñ¸Á±…¥¸ˆ‘…Ñ„µ…Ñ¥½¸ô‰±½Í”ˆù…¹•°ğ½‰ÕÑÑ½¸øñ‰ÕÑÑ½¸±…ÍÌô‰‰Ñ¸ÁÉ¥µ…Éäˆøœ¬¡•‘¥Ñ¥¹œüM…Ù”¡…¹•ÌœèM…Ù”•áÁ•¹Í”œ¤¬œğ½‰ÕÑÑ½¸øğ½‘¥Øøğ½™½É´øœí½Á•¹5½‘…°¡•‘¥Ñ¥¹œü‘¥Ğ•áÁ•¹Í”œè‘•áÁ•¹Í”œ±•‘¥Ñ¥¹œüUÁ‘…Ñ”Ñ¡”•áÁ•¹Í”½ÈÉ•½É…¹½Ñ¡•ÈÁ…åµ•¹ĞÑ½İ…É¥Ğ¸œè‘Ñ¡”É•ÅÕ¥É•Ñ½Ñ…°…¹Ñ¡”…µ½Õ¹ĞÁ…¥Í¼™…È¸œ±½¹Ñ•¹Ğ¤ì •áÁ•¹Í”µ™½É´œ¤¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È ÍÕ‰µ¥Ğœ±•ØôùÍ…Ù•áÁ•¹Í”¡•Ø±”¹¥‘ññ¹Õ±°¤¥ô)…Íå¹Œ™Õ¹Ñ¥½¸Í…Ù•áÁ•¹Í”¡•Ù•¹Ğ±¥¥í•Ù•¹Ğ¹ÁÉ•Ù•¹Ñ•™…Õ±Ğ ¤í½¹ÍĞÉ•ÅÕ¥É•õµ½¹•å%¹ÁÕĞ  •áÁ•¹Í”µÉ•ÅÕ¥É•œ¤¹Ù…±Õ”¤±Á…¥õµ½¹•å%¹ÁÕĞ  •áÁ•¹Í”µÁ…¥œ¤¹Ù…±Õ”¤±‰¥±±UÉ°ô •áÁ•¹Í”µ‰¥±°µÕÉ°œ¤¹Ù…±Õ”¹ÑÉ¥´ ¤í¥˜ …9Õµ‰•È¹¥Í¥¹¥Ñ”¡É•ÅÕ¥É•¥ññÉ•ÅÕ¥É•ğôÁñğ…9Õµ‰•È¹¥Í¥¹¥Ñ”¡Á…¥¥ññÁ…¥ğÀ¥íÑ½…ÍĞ ¹Ñ•ÈÙ…±¥ÉÕÁ•”…µ½Õ¹ÑÌ¸œ¤íÉ•ÑÕÉ¹õ¥˜¡‰¥±±UÉ°¥íÑÉåí½¹ÍĞÕÉ°õ¹•ÜUI0¡‰¥±±UÉ°¤í¥˜¡ÕÉ°¹ÁÉ½Ñ½½°„ôô¡ÑÑÁÌèññÕÉ°¹¡½ÍÑ¹…µ”„ôô‘É¥Ù”¹½½±”¹½´ñğ„ ½yp½™¥±•p½‘p½mµi„µèÀ´å|µt¬ üép½ğ¤¼¹Ñ•ÍĞ¡ÕÉ°¹Á…Ñ¡¹…µ”¥ñğ¡ÕÉ°¹Á…Ñ¡¹…µ”ôôôœ½½Á•¸œ˜™ÕÉ°¹Í•…É¡A…É…µÌ¹¡…Ì ¥œ¤¤¤¥Ñ¡É½Ü€Áõ…Ñ¡íÑ½…ÍĞ ¹Ñ•È„½½±”É¥Ù”™¥±”±¥¹¬¸œ¤íÉ•ÑÕÉ¹õõ½¹ÍĞÁ…å±½…õí‘…Ñ”è •áÁ•¹Í”µ‘…Ñ”œ¤¹Ù…±Õ”±‘•ÍÉ¥ÁÑ¥½¸è •áÁ•¹Í”µ‘•ÍÉ¥ÁÑ¥½¸œ¤¹Ù…±Õ”¹ÑÉ¥´ ¤±‘•Á…ÉÑµ•¹Ğè •áÁ•¹Í”µ‘•Á…ÉÑµ•¹Ğœ¤¹Ù…±Õ”¹ÑÉ¥´ ¤±É•ÅÕ¥É•‘}…µ½Õ¹Ñ}•¹ÑÌéÉ•ÅÕ¥É•±Á…¥‘}…µ½Õ¹Ñ}•¹ÑÌéÁ…¥±‰¥±±}ÕÉ°é‰¥±±UÉ±ôíÑÉåí…İ…¥Ğ…Á¤¡¥ü•áÁ•¹Í•Ì¼œ­•¹½‘•UI%½µÁ½¹•¹Ğ¡¥¤è•áÁ•¹Í•Ìœ±íµ•Ñ¡½é¥üAUPœèA=MPœ±‰½‘äé)M=8¹ÍÑÉ¥¹¥™ä¡Á…å±½…¥ô¤í±½Í•5½‘…° ¤í…İ…¥ĞÉ•™É•Í ¡™…±Í”¤íÑ½…ÍĞ¡¥üáÁ•¹Í”ÕÁ‘…Ñ•¸œèáÁ•¹Í”Í…Ù•Ñ¼Ñ¡”Í¡…É•±•‘•È¸œ¥õ…Ñ ¡”¥íÑ½…ÍĞ¡”¹µ•ÍÍ…•ñğ½Õ±¹½ĞÍ…Ù”Ñ¡”•áÁ•¹Í”¸œ¥õô)™Õ¹Ñ¥½¸½Á•¹½¹ÑÉ¥‰ÕÑ¥½¹½É´ ¥í½¹ÍĞ½¹Ñ•¹Ğôœñ™½É´¥ô‰½¹ÑÉ¥‰ÕÑ¥½¸µ™½É´ˆøñ‘¥Ø±…ÍÌô‰™¥•±‘Ìˆøñ‘¥Ø±…ÍÌô‰™¥•±™Õ±°ˆøñ±…‰•°™½Èô‰½¹ÑÉ¥‰ÕÑ½Èµ¹…µ”ˆù]¡¼Á…¥üğ½±…‰•°øñ¥¹ÁÕĞ¥ô‰½¹ÑÉ¥‰ÕÑ½Èµ¹…µ”ˆµ…á±•¹Ñ ôˆÄÈÀˆÉ•ÅÕ¥É•Á±…•¡½±‘•Èô‰½¹ÑÉ¥‰ÕÑ½È¹…µ”ˆøğ½‘¥Øøñ‘¥Ø±…ÍÌô‰™¥•±ˆøñ±…‰•°™½Èô‰½¹ÑÉ¥‰ÕÑ½Èµ…µ½Õ¹Ğˆùµ½Õ¹Ğ€£Š
+ä¤ğ½±…‰•°øñ¥¹ÁÕĞ¥ô‰½¹ÑÉ¥‰ÕÑ½Èµ…µ½Õ¹ĞˆÑåÁ”ô‰¹Õµ‰•Èˆµ¥¸ôˆÀ¸ÀÄˆÍÑ•ÀôˆÀ¸ÀÄˆÉ•ÅÕ¥É•øğ½‘¥Øøñ‘¥Ø±…ÍÌô‰™¥•±ˆøñ±…‰•°™½Èô‰½¹ÑÉ¥‰ÕÑ½Èµ‘…Ñ”ˆù…Ñ”É••¥Ù•ğ½±…‰•°øñ¥¹ÁÕĞ¥ô‰½¹ÑÉ¥‰ÕÑ½Èµ‘…Ñ”ˆÑåÁ”ô‰‘…Ñ”ˆÙ…±Õ”ôˆœ­Ñ½‘…ä ¤¬œˆÉ•ÅÕ¥É•øğ½‘¥Øøñ‘¥Ø±…ÍÌô‰™¥•±™Õ±°ˆøñ±…‰•°™½Èô‰½¹ÑÉ¥‰ÕÑ½ÈµÁÕÉÁ½Í”ˆùAÕÉÁ½Í”€¡½ÁÑ¥½¹…°¤ğ½±…‰•°øñ¥¹ÁÕĞ¥ô‰½¹ÑÉ¥‰ÕÑ½ÈµÁÕÉÁ½Í”ˆµ…á±•¹Ñ ôˆÄØÀˆÙ…±Õ”ôˆˆÁ±…•¡½±‘•Èô‰1•…Ù”‰±…¹¬™½È„‘½¹…Ñ¥½¸ˆøğ½‘¥Øøğ½‘¥Øøñ‘¥Ø±…ÍÌô‰µ½‘…°µ…Ñ¥½¹Ìˆøñ‰ÕÑÑ½¸ÑåÁ”ô‰‰ÕÑÑ½¸ˆ±…ÍÌô‰‰Ñ¸Á±…¥¸ˆ‘…Ñ„µ…Ñ¥½¸ô‰±½Í”ˆù…¹•°ğ½‰ÕÑÑ½¸øñ‰ÕÑÑ½¸±…ÍÌô‰‰Ñ¸ÁÉ¥µ…ÉäˆùM…Ù”½¹ÑÉ¥‰ÕÑ¥½¸ğ½‰ÕÑÑ½¸øğ½‘¥Øøğ½™½É´øœí½Á•¹5½‘…° ‘½¹ÑÉ¥‰ÕÑ¥½¸œ°I•½É„½¹ÑÉ¥‰ÕÑ¥½¸…±É•…‘äÉ••¥Ù•‰äÑ¡”½Õ¹¥°¸5…¹Õ…±±ä•¹Ñ•É•½¹ÑÉ¥‰ÕÑ¥½¹Ì½Õ¹ĞÑ½İ…ÉÑ¡”Ñ½Ñ…±Ì¥µµ•‘¥…Ñ•±ä¸œ±½¹Ñ•¹Ğ¤ì ½¹ÑÉ¥‰ÕÑ¥½¸µ™½É´œ¤¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È ÍÕ‰µ¥Ğœ±Í…Ù•½¹ÑÉ¥‰ÕÑ¥½¸¥ô)…Íå¹Œ™Õ¹Ñ¥½¸Í…Ù•½¹ÑÉ¥‰ÕÑ¥½¸¡•Ù•¹Ğ¥í•Ù•¹Ğ¹ÁÉ•Ù•¹Ñ•™…Õ±Ğ ¤í½¹ÍĞ…µ½Õ¹Ğõµ½¹•å%¹ÁÕĞ  ½¹ÑÉ¥‰ÕÑ½Èµ…µ½Õ¹Ğœ¤¹Ù…±Õ”¤í¥˜ …9Õµ‰•È¹¥Í¥¹¥Ñ”¡…µ½Õ¹Ğ¥ññ…µ½Õ¹ĞğôÀ¥íÑ½…ÍĞ ¹Ñ•È„Ù…±¥½¹ÑÉ¥‰ÕÑ¥½¸…µ½Õ¹Ğ¸œ¤íÉ•ÑÕÉ¹õÑÉåí…İ…¥Ğ…Á¤ ½¹ÑÉ¥‰ÕÑ¥½¹Ìœ±íµ•Ñ¡½èA=MPœ±‰½‘äé)M=8¹ÍÑÉ¥¹¥™ä¡í¹…µ”è ½¹ÑÉ¥‰ÕÑ½Èµ¹…µ”œ¤¹Ù…±Õ”¹ÑÉ¥´ ¤±…µ½Õ¹Ñ}•¹ÑÌé…µ½Õ¹Ğ±‘…Ñ”è ½¹ÑÉ¥‰ÕÑ½Èµ‘…Ñ”œ¤¹Ù…±Õ”±ÁÕÉÁ½Í”è ½¹ÑÉ¥‰ÕÑ½ÈµÁÕÉÁ½Í”œ¤¹Ù…±Õ”¹ÑÉ¥´ ¥ô¥ô¤í±½Í•5½‘…° ¤í…İ…¥ĞÉ•™É•Í ¡™…±Í”¤íÑ½…ÍĞ ½¹ÑÉ¥‰ÕÑ¥½¸Í…Ù•Ñ¼Ñ¡”Í¡…É•±•‘•È¸œ¥õ…Ñ ¡”¥íÑ½…ÍĞ¡”¹µ•ÍÍ…•ñğ½Õ±¹½ĞÍ…Ù”½¹ÑÉ¥‰ÕÑ¥½¸¸œ¥õô)™Õ¹Ñ¥½¸½Á•¹I•Ù¥•Ü ¥í½¹ÍĞÁ•¹‘¥¹œõÍÑ…Ñ”¹½¹ÑÉ¥‰ÕÑ¥½¹Ì¹™¥±Ñ•È¡Œôù9Õµ‰•È¡Œ¹Ù•É¥™¥•¤„ôôÄ¤¹Í½ÉĞ ¡„±ˆ¤ôùMÑÉ¥¹œ¡ˆ¹‘…Ñ”¤¹±½…±•½µÁ…É”¡MÑÉ¥¹œ¡„¹‘…Ñ”¤¤¤í½¹ÍĞ±¥ÍĞõÁ•¹‘¥¹œ¹±•¹Ñ ıÁ•¹‘¥¹œ¹µ…À¡Œôøœñ‘¥Ø±…ÍÌô‰É•Ù¥•ÜµÉ½Üˆøñ‘¥Ø±…ÍÌô‰É•Ù¥•Üµµ…¥¸ˆøñ‘¥Ø±…ÍÌô‰É•Ù¥•Üµ¹…µ”ˆøœ­•ÍŒ¡Œ¹¹…µ•ñğ½É´É•ÍÁ½¹‘•¹Ğœ¤¬œğ½‘¥Øøñ‘¥Ø±…ÍÌô‰µ•Ñ„ˆøœ­‘…Ñ•µĞ¡Œ¹‘…Ñ”¤¬œƒ
+Ü€œ­•ÍŒ¡Œ¹Í½ÕÉ•}¹…µ•ñğ½¹¹•Ñ•Í¡••Ğœ¤¬œğ½‘¥Øøğ½‘¥Øøñˆ±…ÍÌô‰…µ½Õ¹Ğˆøœ­µ½¹•å•¹ÑÌ¡Œ¹…µ½Õ¹Ñ}•¹ÑÌ¤¬œğ½ˆøñ‰ÕÑÑ½¸±…ÍÌô‰‰Ñ¸ÁÉ¥µ…Éäˆ‘…Ñ„µ…Ñ¥½¸ô‰½¹™¥É´µ½¹ÑÉ¥‰ÕÑ¥½¸ˆ‘…Ñ„µ¥ôˆœ­•ÍŒ¡Œ¹¥¤¬œˆù½¹™¥É´É••¥Ù•ğ½‰ÕÑÑ½¸øğ½‘¥Øøœ¤¹©½¥¸ œœ¤èœñ‘¥Ø±…ÍÌô‰•µÁÑäˆøñˆù9¼½¹ÑÉ¥‰ÕÑ¥½¹Ì…İ…¥Ñ¥¹œÉ•Ù¥•Üğ½ˆù9•ÜÍ¡••Ğ•¹ÑÉ¥•Ìµ…É­•A…¥İ¥±°…ÁÁ•…È¡•É”…™Ñ•ÈÉ•™É•Í ¸ğ½‘¥Øøœí½¹ÍĞ½¹Ñ•¹Ğôœñ‘¥Ø±…ÍÌô‰Í¡••Ğµ±¥ÍĞˆøœ­±¥ÍĞ¬œğ½‘¥Øøñ‘¥Ø±…ÍÌô‰…±•ÉĞˆù¡•¬Ñ¡”¥¹½µ¥¹œÉ•‘¥Ğ¥¸Ñ¡”½Õ¹¥°‰…¹¬ÍÑ…Ñ•µ•¹Ğ‰•™½É”½¹™¥Éµ¥¹œ¸™½É´É•ÍÁ½¹Í”µ…É­•ƒŠqA…¥“Št¥Ì¹½Ğ¥¹‘•Á•¹‘•¹ĞÁÉ½½˜½˜Á…åµ•¹Ğ¸ğ½‘¥Øøñ‘¥Ø±…ÍÌô‰µ½‘…°µ…Ñ¥½¹Ìˆøñ‰ÕÑÑ½¸±…ÍÌô‰‰Ñ¸Á±…¥¸ˆ‘…Ñ„µ…Ñ¥½¸ô‰±½Í”ˆù½¹”ğ½‰ÕÑÑ½¸øğ½‘¥Øøœí½Á•¹5½‘…° I•Ù¥•Ü½¹ÑÉ¥‰ÕÑ¥½¹Ìœ°½¹™¥É´•… É•Á½ÉÑ•Á…åµ•¹Ğ…™Ñ•È¡•­¥¹œÑ¡”‰…¹¬ÍÑ…Ñ•µ•¹Ğ¸œ±½¹Ñ•¹Ğ±ÑÉÕ”¥ô)…Íå¹Œ™Õ¹Ñ¥½¸½¹™¥Éµ½¹ÑÉ¥‰ÕÑ¥½¸¡¥¥íÑÉåí…İ…¥Ğ…Á¤ ½¹ÑÉ¥‰ÕÑ¥½¹Ì¼œ­•¹½‘•UI%½µÁ½¹•¹Ğ¡¥¤±íµ•Ñ¡½èAQ œ±‰½‘äé)M=8¹ÍÑÉ¥¹¥™ä¡íÙ•É¥™¥•éÑÉÕ•ô¥ô¤í…İ…¥ĞÉ•™É•Í ¡™…±Í”¤í½Á•¹I•Ù¥•Ü ¤íÑ½…ÍĞ ½¹ÑÉ¥‰ÕÑ¥½¸½¹™¥Éµ•¸œ¥õ…Ñ ¡”¥íÑ½…ÍĞ¡”¹µ•ÍÍ…•ñğ½Õ±¹½Ğ½¹™¥É´½¹ÑÉ¥‰ÕÑ¥½¸¸œ¥õô)™Õ¹Ñ¥½¸Í½ÕÉ•9…µ”¡ÕÉ°±¥¹‘•à¥íÑÉåí½¹ÍĞÔõ¹•ÜUI0¡ÕÉ°¤±´õÔ¹Á…Ñ¡¹…µ”¹µ…Ñ  ½p½ÍÁÉ•…‘Í¡••ÑÍp½‘p¼¡mx½t¬¤¼¤íÉ•ÑÕÉ¸´˜™µlÅtôôôœÅI(á½	ME™á9\Èİ)=PÍÑé]Y­É=¥™©-	é1Y	E™Q…¡œü½Õ¹¥°É•ÍÁ½¹Í”Í¡••Ğœè½½±”M¡••Ğ€œ¬¡¥¹‘•à¬Ä¥õ…Ñ¡íÉ•ÑÕÉ¸½½±”M¡••Ğ€œ¬¡¥¹‘•à¬Ä¥õô)™Õ¹Ñ¥½¸½Á•¹M¡••ÑÌ ¥í½¹ÍĞ±¥ÍĞõÍÑ…Ñ”¹Í½ÕÉ•Ì¹±•¹Ñ ıÍÑ…Ñ”¹Í½ÕÉ•Ì¹µ…À¡Ìôøœñ‘¥Ø±…ÍÌô‰Í½ÕÉ”µÉ½Üˆøñ‘¥Ø±…ÍÌô‰Í½ÕÉ”µµ…¥¸ˆøñ‘¥Ø±…ÍÌô‰Í½ÕÉ”µ¹…µ”ˆøœ­•ÍŒ¡Ì¹¹…µ”¤¬œğ½‘¥Øøñ‘¥Ø±…ÍÌô‰Í½ÕÉ”µÕÉ°ˆøœ­•ÍŒ¡Ì¹ÕÉ°¤¬œğ½‘¥Øøñ‘¥Ø±…ÍÌô‰µ•Ñ„ˆøœ¬¡Ì¹Íå¹}•ÉÉ½ÈüMå¹Œ¥ÍÍÕ”è€œ­•ÍŒ¡Ì¹Íå¹}•ÉÉ½È¤éÌ¹±…ÍÑ}Íå¹•ü1…ÍĞÍå¹•€œ­¹•Ü…Ñ”¡Ì¹±…ÍÑ}Íå¹•¤¹Ñ½1½…±•MÑÉ¥¹œ ¤è9½ĞÍå¹•å•Ğœ¤¬œğ½‘¥Øøğ½‘¥Øøñ‰ÕÑÑ½¸±…ÍÌô‰‰Ñ¸Á±…¥¸‘…¹•Èˆ‘…Ñ„µ…Ñ¥½¸ô‰É•µ½Ù”µÍ½ÕÉ”ˆ‘…Ñ„µ¥ôˆœ­•ÍŒ¡Ì¹¥¤¬œˆù¥Í½¹¹•Ğğ½‰ÕÑÑ½¸øğ½‘¥Øøœ¤¹©½¥¸ œœ¤èœñ‘¥Ø±…ÍÌô‰•µÁÑäˆøñˆù9¼Í¡••ÑÌ½¹¹•Ñ•ğ½ˆù‘„ÁÕ‰±¥Í¡•°É•…µ½¹±ä½½±”M¡••ÑÌÉ•ÍÁ½¹Í”Ñ…ˆ¸ğ½‘¥Øøœí½¹ÍĞ½¹Ñ•¹Ğôœñ‘¥Ø±…ÍÌô‰Í¡••Ğµ±¥ÍĞˆøœ­±¥ÍĞ¬œğ½‘¥Øøñ™½É´¥ô‰Í½ÕÉ”µ™½É´ˆÍÑå±”ô‰µ…É¥¸µÑ½ÀèÄÕÁàˆøñ‘¥Ø±…ÍÌô‰™¥•±ˆøñ±…‰•°™½Èô‰Í¡••ĞµÕÉ°ˆù½½±”M¡••ÑÌUI0ğ½±…‰•°øñ¥¹ÁÕĞ¥ô‰Í¡••ĞµÕÉ°ˆÑåÁ”ô‰ÕÉ°ˆÉ•ÅÕ¥É•Á±…•¡½±‘•Èô‰¡ÑÑÁÌè¼½‘½Ì¹½½±”¹½´½ÍÁÉ•…‘Í¡••ÑÌ½¿Š˜½•‘¥Ğı¥÷Š˜ˆøñ‘¥Ø±…ÍÌô‰¡¥¹Ğˆù½¹¹•Ğ„Í•Á…É…Ñ”É•ÍÁ½¹Í”Ñ…ˆ½¹Ñ…¥¹¥¹œ½¹±äÑ¡”™¥•±‘Ì¹••‘•™½ÈÑ¡”±•‘•È¸Q¡”•á¥ÍÑ¥¹œ½Õ¹¥°É•ÍÁ½¹Í”Í¡••Ğ¥ÌÁÉ•±½…‘•¸ğ½‘¥Øøğ½‘¥Øøñ‘¥Ø±…ÍÌô‰…±•ÉĞˆù½½±”M¡••ÑÌÍ½ÕÉ•ÌµÕÍĞ‰”ÁÕ‰±¥Œ½É•…µ½¹±ä™½ÈÑ¡”Í•ÉÙ•ÈÑ¼¥µÁ½ÉĞÑ¡•´¸¼¹½Ğ½¹¹•Ğ„Ñ…ˆ½¹Ñ…¥¹¥¹œÁÉ¥Ù…Ñ”•µ…¥±Ì°Á¡½¹”¹Õµ‰•ÉÌ°½È½Ñ¡•ÈÍ•¹Í¥Ñ¥Ù”…¹Íİ•ÉÌ¸ğ½‘¥Øøñ‘¥Ø±…ÍÌô‰µ½‘…°µ…Ñ¥½¹Ìˆøñ‰ÕÑÑ½¸ÑåÁ”ô‰‰ÕÑÑ½¸ˆ±…ÍÌô‰‰Ñ¸Á±…¥¸ˆ‘…Ñ„µ…Ñ¥½¸ô‰±½Í”ˆù½¹”ğ½‰ÕÑÑ½¸øñ‰ÕÑÑ½¸±…ÍÌô‰‰Ñ¸ÁÉ¥µ…Éäˆù‘Í¡••Ğğ½‰ÕÑÑ½¸øğ½‘¥Øøğ½™½É´øœí½Á•¹5½‘…° ½½±”M¡••ÑÌœ°½¹¹•ĞµÕ±Ñ¥Á±”™½É´É•ÍÁ½¹Í”Ñ…‰Ì¸œ±½¹Ñ•¹Ğ±ÑÉÕ”¤ì Í½ÕÉ”µ™½É´œ¤¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È ÍÕ‰µ¥Ğœ±…‘‘M½ÕÉ”¥ô)…Íå¹Œ™Õ¹Ñ¥½¸…‘‘M½ÕÉ”¡•Ù•¹Ğ¥í•Ù•¹Ğ¹ÁÉ•Ù•¹Ñ•™…Õ±Ğ ¤í½¹ÍĞÕÉ°ô Í¡••ĞµÕÉ°œ¤¹Ù…±Õ”¹ÑÉ¥´ ¤íÑÉåí…İ…¥Ğ…Á¤ Í½ÕÉ•Ìœ±íµ•Ñ¡½èA=MPœ±‰½‘äé)M=8¹ÍÑÉ¥¹¥™ä¡íÕÉ°±¹…µ”éÍ½ÕÉ•9…µ”¡ÕÉ°±ÍÑ…Ñ”¹Í½ÕÉ•Ì¹±•¹Ñ ¥ô¥ô¤í…İ…¥ĞÉ•™É•Í ¡ÑÉÕ”¤í½Á•¹M¡••ÑÌ ¤íÑ½…ÍĞ ½½±”M¡••Ğ½¹¹•Ñ•¸œ¥õ…Ñ ¡”¥íÑ½…ÍĞ¡”¹µ•ÍÍ…•ñğ½Õ±¹½Ğ½¹¹•ĞÑ¡”Í¡••Ğ¸œ¥õô)…Íå¹Œ™Õ¹Ñ¥½¸É•µ½Ù•M½ÕÉ”¡¥¥í¥˜ …½¹™¥É´ ¥Í½¹¹•ĞÑ¡¥ÌÍ¡••ĞüAÉ•Ù¥½ÕÍ±ä¥µÁ½ÉÑ•½¹ÑÉ¥‰ÕÑ¥½¹Ìİ¥±°É•µ…¥¸¥¸Ñ¡”±•‘•È¸œ¤¥É•ÑÕÉ¸íÑÉåí…İ…¥Ğ…Á¤ Í½ÕÉ•Ì¼œ­•¹½‘•UI%½µÁ½¹•¹Ğ¡¥¤±íµ•Ñ¡½è1Qô¤í…İ…¥ĞÉ•™É•Í ¡™…±Í”¤í½Á•¹M¡••ÑÌ ¤íÑ½…ÍĞ M¡••Ğ‘¥Í½¹¹•Ñ•ì•á¥ÍÑ¥¹œÉ•½É‘Ìİ•É”­•ÁĞ¸œ¥õ…Ñ ¡”¥íÑ½…ÍĞ¡”¹µ•ÍÍ…•ñğ½Õ±¹½Ğ‘¥Í½¹¹•ĞÑ¡”Í¡••Ğ¸œ¥õô)™Õ¹Ñ¥½¸Ù¥•İ	¥±°¡¥¥í½¹ÍĞ„õ‘½Õµ•¹Ğ¹É•…Ñ•±•µ•¹Ğ „œ¤í„¹¡É•˜ôœ½…Á¤½•áÁ•¹Í•Ì¼œ­•¹½‘•UI%½µÁ½¹•¹Ğ¡¥¤¬œ½‰¥±°œí„¹Ñ…É•Ğô}‰±…¹¬œí„¹É•°ô¹½½Á•¹•Èœí‘½Õµ•¹Ğ¹‰½‘ä¹…ÁÁ•¹‘¡¥±¡„¤í„¹±¥¬ ¤í„¹É•µ½Ù” ¥ô)‘½Õµ•¹Ğ¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È ±¥¬œ±•Ù•¹Ğôùí½¹ÍĞ‰ÕÑÑ½¸õ•Ù•¹Ğ¹Ñ…É•Ğ¹±½Í•ÍĞ m‘…Ñ„µ…Ñ¥½¹tœ¤í¥˜ …‰ÕÑÑ½¸¥É•ÑÕÉ¸í½¹ÍĞ…Ñ¥½¸õ‰ÕÑÑ½¸¹‘…Ñ…Í•Ğ¹…Ñ¥½¸±¥õ‰ÕÑÑ½¸¹‘…Ñ…Í•Ğ¹¥í¥˜¡…Ñ¥½¸ôôô±½Í”œ¥±½Í•5½‘…° ¤í¥˜¡…Ñ¥½¸ôôô‰…­‘É½Àœ˜™•Ù•¹Ğ¹Ñ…É•Ğôôõ‰ÕÑÑ½¸¥±½Í•5½‘…° ¤í¥˜¡…Ñ¥½¸ôôô•‘¥Ğµ•áÁ•¹Í”œ¥í½¹ÍĞ•áÁ•¹Í”õÍÑ…Ñ”¹•áÁ•¹Í•Ì¹™¥¹¡”ôù”¹¥ôôõ¥¤í¥˜¡•áÁ•¹Í”¥½Á•¹áÁ•¹Í•½É´¡•áÁ•¹Í”¥õ¥˜¡…Ñ¥½¸ôôôÙ¥•Üµ‰¥±°œ¥Ù¥•İ	¥±°¡¥¤í¥˜¡…Ñ¥½¸ôôô½¹™¥É´µ½¹ÑÉ¥‰ÕÑ¥½¸œ¥½¹™¥Éµ½¹ÑÉ¥‰ÕÑ¥½¸¡¥¤í¥˜¡…Ñ¥½¸ôôôÉ•µ½Ù”µÍ½ÕÉ”œ¥É•µ½Ù•M½ÕÉ”¡¥¥ô¤ì( …‘µ•áÁ•¹Í”µ‰Ñ¸œ¤¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È ±¥¬œ° ¤ôù½Á•¹áÁ•¹Í•½É´ ¤¤ì …‘µ½¹ÑÉ¥‰ÕÑ¥½¸µ‰Ñ¸œ¤¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È ±¥¬œ±½Á•¹½¹ÑÉ¥‰ÕÑ¥½¹½É´¤ì É•Ù¥•Üµ‰Ñ¸œ¤¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È ±¥¬œ±½Á•¹I•Ù¥•Ü¤ì Í¡••ÑÌµ‰Ñ¸œ¤¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È ±¥¬œ±½Á•¹M¡••ÑÌ¤ì É•™É•Í µ‰Ñ¸œ¤¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È ±¥¬œ° ¤ôùÉ•™É•Í ¡ÑÉÕ”¤¤ì •áÁ•¹Í”µÍ•…É œ¤¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È ¥¹ÁÕĞœ±É•¹‘•ÉáÁ•¹Í•Ì¤ì ÍÑ…ÑÕÌµ™¥±Ñ•Èœ¤¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È ¡…¹”œ±É•¹‘•ÉáÁ•¹Í•Ì¤ì)™Õ¹Ñ¥½¸Í¡½İ1½¥¸¡µ•ÍÍ…”ôœœ¥ì€ …ÁÀµÍ¡•±°œ¤¹±…ÍÍ1¥ÍĞ¹…‘ ¡¥‘‘•¸œ¤ì ±½¥¸µÍÉ••¸œ¤¹±…ÍÍ1¥ÍĞ¹É•µ½Ù” ¡¥‘‘•¸œ¤ì ±½¥¸µ•ÉÉ½Èœ¤¹Ñ•áÑ½¹Ñ•¹Ğõµ•ÍÍ…”ì ½Õ¹¥°µÁ…ÍÍİ½Éœ¤¹™½ÕÌ ¤ô)™Õ¹Ñ¥½¸Í¡½İ]½É­ÍÁ…” ¥ì€ ±½¥¸µÍÉ••¸œ¤¹±…ÍÍ1¥ÍĞ¹…‘ ¡¥‘‘•¸œ¤ì …ÁÀµÍ¡•±°œ¤¹±…ÍÍ1¥ÍĞ¹É•µ½Ù” ¡¥‘‘•¸œ¤ô)…Íå¹Œ™Õ¹Ñ¥½¸ÍÕ‰µ¥Ñ1½¥¸¡•Ù•¹Ğ¥í•Ù•¹Ğ¹ÁÉ•Ù•¹Ñ•™…Õ±Ğ ¤í½¹ÍĞ‰ÕÑÑ½¸ô ±½¥¸µ‰Ñ¸œ¤í‰ÕÑÑ½¸¹‘¥Í…‰±•õÑÉÕ”í‰ÕÑÑ½¸¹Ñ•áÑ½¹Ñ•¹ĞôM¥¹¥¹œ¥»Š˜œì ±½¥¸µ•ÉÉ½Èœ¤¹Ñ•áÑ½¹Ñ•¹ĞôœœíÑÉåí…İ…¥Ğ…Á¤ …ÕÑ ½±½¥¸œ±íµ•Ñ¡½èA=MPœ±‰½‘äé)M=8¹ÍÑÉ¥¹¥™ä¡íÁ…ÍÍİ½Éè ½Õ¹¥°µÁ…ÍÍİ½Éœ¤¹Ù…±Õ•ô¥ô¤ì ½Õ¹¥°µÁ…ÍÍİ½Éœ¤¹Ù…±Õ”ôœœíÍ¡½İ]½É­ÍÁ…” ¤í…İ…¥Ğ±½…‘…Ñ„ ¤í¥˜¡ÍÑ…Ñ”¹É•…‘ä˜™ÍÑ…Ñ”¹Í½ÕÉ•Ì¹±•¹Ñ ¥É•™É•Í ¡ÑÉÕ”¥õ…Ñ ¡”¥ì ±½¥¸µ•ÉÉ½Èœ¤¹Ñ•áÑ½¹Ñ•¹Ğõ”¹µ•ÍÍ…•ñğ½Õ±¹½ĞÍ¥¸¥¸¸œì ½Õ¹¥°µÁ…ÍÍİ½Éœ¤¹Í•±•Ğ ¥õ™¥¹…±±åí‰ÕÑÑ½¸¹‘¥Í…‰±•õ™…±Í”í‰ÕÑÑ½¸¹Ñ•áÑ½¹Ñ•¹ĞôM¥¸¥¸õô)…Íå¹Œ™Õ¹Ñ¥½¸Í¥¹=ÕĞ ¥íÑÉåí…İ…¥Ğ…Á¤ …ÕÑ ½±½½ÕĞœ±íµ•Ñ¡½èA=MPœ±‰½‘äé)M=8¹ÍÑÉ¥¹¥™ä¡íô¥ô¥õ…Ñ¡íõÍÑ…Ñ”õíÍ½ÕÉ•Ìémt±½¹ÑÉ¥‰ÕÑ¥½¹Ìémt±•áÁ•¹Í•Ìémt±É•…‘äé™…±Í”±‰ÕÍäé™…±Í•ôíÍ¡½İ1½¥¸ e½Ô¡…Ù”Í¥¹•½ÕĞ¸œ¥ô)…Íå¹Œ™Õ¹Ñ¥½¸‰½½Ğ ¥íÑÉåí½¹ÍĞÍ•ÍÍ¥½¸õ…İ…¥Ğ…Á¤ …ÕÑ ½Í•ÍÍ¥½¸œ¤í¥˜ …Í•ÍÍ¥½¸¹…ÕÑ¡•¹Ñ¥…Ñ•¥íÍ¡½İ1½¥¸ ¤íÉ•ÑÕÉ¹õÍ¡½İ]½É­ÍÁ…” ¤í…İ…¥Ğ±½…‘…Ñ„ ¤í¥˜¡ÍÑ…Ñ”¹É•…‘ä˜™ÍÑ…Ñ”¹Í½ÕÉ•Ì¹±•¹Ñ ¥É•™É•Í ¡ÑÉÕ”¥õ…Ñ¡íÍ¡½İ1½¥¸ ½Õ±¹½Ğ¡•¬å½ÕÈÍ¥¸µ¥¸¸A±•…Í”ÑÉä……¥¸¸œ¥õô ±½¥¸µ™½É´œ¤¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È ÍÕ‰µ¥Ğœ±ÍÕ‰µ¥Ñ1½¥¸¤ì ±½½ÕĞµ‰Ñ¸œ¤¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È ±¥¬œ±Í¥¹=ÕĞ¤í‰½½Ğ ¤íİ¥¹‘½Ü¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È ™½ÕÌœ° ¤ôùí¥˜¡ÍÑ…Ñ”¹É•…‘ä¥É•™É•Í ¡ÑÉÕ”¥ô¤í‘½Õµ•¹Ğ¹…‘‘Ù•¹Ñ1¥ÍÑ•¹•È Ù¥Í¥‰¥±¥Ñå¡…¹”œ° ¤ôùí¥˜ …‘½Õµ•¹Ğ¹¡¥‘‘•¸˜™ÍÑ…Ñ”¹É•…‘ä¥É•™É•Í ¡ÑÉÕ”¥ô¤íÍ•Ñ%¹Ñ•ÉÙ…°  ¤ôùí¥˜ …‘½Õµ•¹Ğ¹¡¥‘‘•¸˜™ÍÑ…Ñ”¹É•…‘ä¥É•™É•Í ¡ÑÉÕ”¥ô°ÄÈÀÀÀÀ¤ì(ğ½ÍÉ¥ÁĞø(ğ½‰½‘äø(ğ½¡Ñµ°ø
