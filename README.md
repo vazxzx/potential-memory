@@ -45,6 +45,10 @@ The first configured source is the `Form Responses 1` tab (`gid=205110995`) in t
 
 Publishing a tab makes its contents readable to anyone with the link. Connect only tabs that contain the ledger fields needed (name, amount/payment response, and date); do not publish email addresses, phone numbers, payment screenshots, or other private form responses. UPI transaction IDs and sheet row numbers are not stored or displayed by this app.
 
+
+
+Bill handling currently stores a Google Drive file link only. Upload bills to Drive separately and paste the link into the expense form; council members still need Drive permission to open it. The app does not upload files to Drive automatically yet.
+
 ## Shared storage and access
 
 Expenses, manual contributions, connected sources, imported contribution confirmations, and bill links are stored in D1. To attach a bill, upload it to Google Drive and paste its file link in the expense form. Council members must have permission to view the file in Drive. The app only opens Google Drive file links after checking the council sign-in; Google Drive still enforces its own file permissions. Disconnecting a sheet stops future imports but keeps already imported entries in the ledger.
