@@ -106,6 +106,170 @@ async function requireCouncil(request, env) {
   throw new Error("Council sign-in is required.");
 }
 
+function googleRedirectUri(request) {
+  return new URL("/api/drive/callback", request.url).toString();
+}
+
+function googleClient(env) {
+  const clientId = String(env.GOOGLE_CLIENT_ID || "").trim();
+  const clientSecret = String(env.GOOGLE_CLIENT_SECRET || "").trim();
+  if (!clientId || !clientSecret) throw new Error("Google Drive is not configured for this Pages project.");
+  return { clientId, clientSecret };
+}
+
+async function sha256Base64Url(value) {
+  return encodeBase64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))));
+}
+
+async function refreshTokenKey(env) {
+  const secret = String(env.COUNCIL_SESSION_SECRET || "");
+  if (secret.length < 32) throw new Error("Google Drive token encryption is not configured.");
+  const raw = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("google-drive-refresh-token:" + secret));
+  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function encryptRefreshToken(env, token) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await refreshTokenKey(env), new TextEncoder().encode(token));
+  return { ciphertext: encodeBase64Url(new Uint8Array(encrypted)), iv: encodeBase64Url(iv) };
+}
+
+async function decryptRefreshToken(env, row) {
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: decodeBase64Url(row.refresh_token_iv) }, await refreshTokenKey(env), decodeBase64Url(row.refresh_token_ciphertext));
+  return new TextDecoder().decode(plain);
+}
+
+async function googleAccessToken(env, config) {
+  const { clientId, clientSecret } = googleClient(env);
+  let refreshToken;
+  try { refreshToken = await decryptRefreshToken(env, config); }
+  catch { throw new Error("Google Drive connection is unavailable. Reconnect Google Drive."); }
+  const response = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, refresh_token: refreshToken, grant_type: "refresh_token" })
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.access_token) throw new Error("Google Drive authorization expired. Reconnect Google Drive.");
+  return data.access_token;
+}
+
+async function driveConfig(db) {
+  return db.prepare("SELECT refresh_token_ciphertext, refresh_token_iv, folder_id FROM google_drive_config WHERE id=1").first();
+}
+
+async function createDriveFolder(accessToken) {
+  const response = await fetch("https://www.googleapis.com/drive/v3/files?fields=id", {
+    method: "POST",
+    headers: { authorization: "Bearer " + accessToken, "content-type": "application/json" },
+    body: JSON.stringify({ name: "Council Finance Bills", mimeType: "application/vnd.google-apps.folder" })
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.id) throw new Error("Could not create the council bills folder in Google Drive.");
+  return data.id;
+}
+
+async function driveStatus(db) {
+  return { connected: !!await driveConfig(db) };
+}
+
+async function startGoogleConnect(request, env) {
+  const { clientId } = googleClient(env), db = env.DB;
+  const stateBytes = crypto.getRandomValues(new Uint8Array(32));
+  const state = encodeBase64Url(stateBytes);
+  const verifier = encodeBase64Url(crypto.getRandomValues(new Uint8Array(48)));
+  const challenge = await sha256Base64Url(verifier);
+  const expiresAt = Date.now() + 10 * 60 * 1000;
+  await db.prepare("DELETE FROM google_oauth_states WHERE expires_at<=?").bind(Date.now()).run();
+  await db.prepare("INSERT INTO google_oauth_states (state_hash, code_verifier, expires_at) VALUES (?, ?, ?)").bind(await sha256Base64Url(state), verifier, expiresAt).run();
+  const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+  authUrl.search = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: googleRedirectUri(request),
+    response_type: "code",
+    scope: "https://www.googleapis.com/auth/drive.file",
+    access_type: "offline",
+    prompt: "consent",
+    include_granted_scopes: "true",
+    state,
+    code_challenge: challenge,
+    code_challenge_method: "S256"
+  }).toString();
+  return json({ authorizationUrl: authUrl.toString() });
+}
+
+async function finishGoogleConnect(request, env) {
+  const callback = new URL(request.url), state = callback.searchParams.get("state") || "", code = callback.searchParams.get("code") || "";
+  if (!state || !code || callback.searchParams.has("error")) return Response.redirect(new URL("/?drive=cancelled", request.url), 303);
+  const stateHash = await sha256Base64Url(state);
+  const consumed = await env.DB.prepare("DELETE FROM google_oauth_states WHERE state_hash=? AND expires_at>? RETURNING code_verifier").bind(stateHash, Date.now()).first();
+  if (!consumed) return Response.redirect(new URL("/?drive=state-expired", request.url), 303);
+
+  const { clientId, clientSecret } = googleClient(env);
+  const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      code,
+      client_id: clientId,
+      client_secret: clientSecret,
+      redirect_uri: googleRedirectUri(request),
+      grant_type: "authorization_code",
+      code_verifier: consumed.code_verifier
+    })
+  });
+  const tokens = await tokenResponse.json().catch(() => ({}));
+  if (!tokenResponse.ok || !tokens.access_token) return Response.redirect(new URL("/?drive=connect-failed", request.url), 303);
+  const existing = await driveConfig(env.DB);
+  const refreshToken = tokens.refresh_token || (existing ? await decryptRefreshToken(env, existing) : "");
+  if (!refreshToken) return Response.redirect(new URL("/?drive=missing-refresh-token", request.url), 303);
+  const accessToken = tokens.access_token;
+  let folderId = existing?.folder_id || "";
+  if (!folderId) folderId = await createDriveFolder(accessToken);
+  const encrypted = await encryptRefreshToken(env, refreshToken);
+  await env.DB.prepare("INSERT INTO google_drive_config (id, refresh_token_ciphertext, refresh_token_iv, folder_id, connected_at) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET refresh_token_ciphertext=excluded.refresh_token_ciphertext, refresh_token_iv=excluded.refresh_token_iv, folder_id=excluded.folder_id, connected_at=excluded.connected_at")
+    .bind(encrypted.ciphertext, encrypted.iv, folderId, now()).run();
+  return Response.redirect(new URL("/?drive=connected", request.url), 303);
+}
+
+async function uploadDriveBill(db, env, expense, file) {
+  if (!(file instanceof File) || !["image/jpeg", "image/png", "image/webp"].includes(file.type)) return fail("Choose a JPEG, PNG, or WebP bill image.");
+  if (file.size > 8 * 1024 * 1024) return fail("Bill images must be 8 MB or smaller.");
+  const config = await driveConfig(db);
+  if (!config) return fail("Connect Google Drive before uploading a bill.", 409);
+  const accessToken = await googleAccessToken(env, config);
+  const boundary = "council-bill-" + uuid();
+  const metadata = JSON.stringify({ name: String(file.name || "bill image").replace(/[\\/\0-\x1f]/g, "_").slice(0, 180), parents: [config.folder_id] });
+  const prefix = new TextEncoder().encode("--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + metadata + "\r\n--" + boundary + "\r\nContent-Type: " + file.type + "\r\n\r\n");
+  const suffix = new TextEncoder().encode("\r\n--" + boundary + "--");
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const payload = new Uint8Array(prefix.length + bytes.length + suffix.length);
+  payload.set(prefix, 0); payload.set(bytes, prefix.length); payload.set(suffix, prefix.length + bytes.length);
+  const response = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType", {
+    method: "POST",
+    headers: { authorization: "Bearer " + accessToken, "content-type": "multipart/related; boundary=" + boundary },
+    body: payload
+  });
+  const uploaded = await response.json().catch(() => ({}));
+  if (!response.ok || !uploaded.id) return fail("Google Drive could not save the bill image. Check the Drive connection and storage quota.", 502);
+  await db.prepare("UPDATE expenses SET bill_drive_file_id=?, bill_name=?, bill_type=?, bill_url=NULL, updated_at=? WHERE id=?")
+    .bind(uploaded.id, String(uploaded.name || file.name || "bill image").slice(0, 180), String(uploaded.mimeType || file.type), now(), expense.id).run();
+  if (expense.bill_drive_file_id) {
+    await fetch("https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(expense.bill_drive_file_id), { method: "DELETE", headers: { authorization: "Bearer " + accessToken } }).catch(() => {});
+  }
+  return json({ ok: true, fileId: uploaded.id });
+}
+
+async function streamDriveBill(request, env, expense) {
+  const config = await driveConfig(env.DB);
+  if (!config) return fail("Google Drive is not connected.", 409);
+  const accessToken = await googleAccessToken(env, config);
+  const response = await fetch("https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(expense.bill_drive_file_id) + "?alt=media", { headers: { authorization: "Bearer " + accessToken } });
+  if (!response.ok) return fail("The bill could not be opened from Google Drive.", 502);
+  const mime = ["image/jpeg", "image/png", "image/webp"].includes(expense.bill_type) ? expense.bill_type : "application/octet-stream";
+  return new Response(response.body, { headers: { "content-type": mime, "content-disposition": "inline; filename*=UTF-8''" + encodeURIComponent(expense.bill_name || "bill"), "cache-control": "private, no-store", "x-content-type-options": "nosniff" } });
+}
+
 function parseSheetUrl(value) {
   let url;
   try { url = new URL(value); } catch { throw new Error("Enter a valid Google Sheets URL."); }
@@ -212,14 +376,15 @@ async function syncSource(db, source) {
 }
 
 async function bootstrap(env) {
-  const [sources, contributions, expenses] = await Promise.all([
+  const [sources, contributions, expenses, drive] = await Promise.all([
     env.DB.prepare("SELECT id, name, url, last_synced, sync_error FROM sources WHERE active=1 ORDER BY created_at").all(),
     env.DB.prepare("SELECT c.id, c.origin, c.name, c.amount_cents, c.date, c.purpose, c.verified, s.name AS source_name FROM contributions c LEFT JOIN sources s ON s.id=c.source_id ORDER BY c.date DESC, c.created_at DESC").all(),
-    env.DB.prepare("SELECT expense_no, id, date, description, department, required_amount_cents, paid_amount_cents, bill_url, created_at, updated_at FROM expenses ORDER BY date DESC, created_at DESC").all()
+    env.DB.prepare("SELECT expense_no, id, date, description, department, required_amount_cents, paid_amount_cents, bill_url, bill_drive_file_id, bill_name, bill_type, created_at, updated_at FROM expenses ORDER BY date DESC, created_at DESC").all(),
+    driveConfig(env.DB)
   ]);
   const lastSync = sources.results.reduce((latest, source) => source.last_synced && source.last_synced > latest ? source.last_synced : latest, "");
   const cleanExpenses = expenses.results.map(expense => ({ ...expense, status: expense.paid_amount_cents >= expense.required_amount_cents ? "paid" : "pending" }));
-  return json({ sources: sources.results, contributions: contributions.results, expenses: cleanExpenses, lastSync });
+  return json({ sources: sources.results, contributions: contributions.results, expenses: cleanExpenses, lastSync, driveConnected: !!drive });
 }
 
 async function bodyJson(request) {
@@ -245,6 +410,8 @@ async function route(request, env) {
   const parts = url.pathname.split("/").filter(Boolean).slice(1);
   const method = request.method.toUpperCase();
   if (parts.length === 1 && parts[0] === "bootstrap" && method === "GET") return bootstrap(env);
+  if (parts.length === 2 && parts[0] === "drive" && parts[1] === "connect" && method === "POST") return startGoogleConnect(request, env);
+  if (parts.length === 2 && parts[0] === "drive" && parts[1] === "callback" && method === "GET") return finishGoogleConnect(request, env);
 
   if (parts.length === 1 && parts[0] === "sync" && method === "POST") {
     const sources = await env.DB.prepare("SELECT * FROM sources WHERE active=1 ORDER BY created_at").all();
@@ -304,19 +471,26 @@ async function route(request, env) {
     const body = await bodyJson(request), id = decodeURIComponent(parts[1]), date = String(body.date || ""), description = String(body.description || "").trim().slice(0, 180), department = String(body.department || "").trim().slice(0, 80), required = Number(body.required_amount_cents), paid = Number(body.paid_amount_cents), billUrl = validDriveBillUrl(body.bill_url);
     if (!validDate(date) || !description || !department) return fail("Date, description, and department are required.");
     if (!Number.isSafeInteger(required) || required <= 0 || !Number.isSafeInteger(paid) || paid < 0) return fail("Enter valid amount required and amount paid values.");
-    const result = await env.DB.prepare("UPDATE expenses SET date=?, description=?, department=?, required_amount_cents=?, paid_amount_cents=?, bill_url=?, updated_at=? WHERE id=?")
-      .bind(date, description, department, required, paid, billUrl, now(), id).run();
+    const result = await env.DB.prepare("UPDATE expenses SET date=?, description=?, department=?, required_amount_cents=?, paid_amount_cents=?, bill_url=?, bill_drive_file_id=CASE WHEN ?!='' THEN NULL ELSE bill_drive_file_id END, updated_at=? WHERE id=?")
+      .bind(date, description, department, required, paid, billUrl, billUrl, now(), id).run();
     if (!result.meta.changes) return fail("Expense not found.", 404);
     return json({ id });
   }
   if (parts.length === 3 && parts[0] === "expenses" && parts[2] === "bill") {
     const id = decodeURIComponent(parts[1]);
-    const expense = await env.DB.prepare("SELECT id, bill_url FROM expenses WHERE id=?").bind(id).first();
+    const expense = await env.DB.prepare("SELECT id, bill_url, bill_drive_file_id, bill_name, bill_type FROM expenses WHERE id=?").bind(id).first();
     if (!expense) return fail("Expense not found.", 404);
+    if (method === "POST") {
+      const form = await request.formData();
+      return uploadDriveBill(env.DB, env, expense, form.get("bill"));
+    }
     if (method === "GET") {
-      if (!expense.bill_url) return fail("No Google Drive bill link is attached to this expense.", 404);
-      const safeUrl = validDriveBillUrl(expense.bill_url);
-      return new Response(null, { status: 302, headers: { location: safeUrl, "cache-control": "private, no-store" } });
+      if (expense.bill_drive_file_id) return streamDriveBill(request, env, expense);
+      if (expense.bill_url) {
+        const safeUrl = validDriveBillUrl(expense.bill_url);
+        return new Response(null, { status: 302, headers: { location: safeUrl, "cache-control": "private, no-store" } });
+      }
+      return fail("No bill image is attached to this expense.", 404);
     }
   }
   return fail("API route not found.", 404);
@@ -329,6 +503,7 @@ export async function onRequest(context) {
     }
     const parts = new URL(context.request.url).pathname.split("/").filter(Boolean).slice(1);
     if (parts[0] === "auth") return await authenticate(context.request, context.env, parts);
+    if (parts[0] === "drive" && parts[1] === "callback" && context.request.method.toUpperCase() === "GET") return await route(context.request, context.env);
     await requireCouncil(context.request, context.env);
     return await route(context.request, context.env);
   } catch (error) {
