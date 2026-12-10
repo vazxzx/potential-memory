@@ -39,6 +39,14 @@ body{font-family:var(--font-ui)}
 .summary{gap:12px}
 @media(max-width:1050px){.summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:560px){.metric{min-height:88px;padding:11px 12px}.summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){
+  #contributor-root .table,#declined-root .table{display:table;width:100%;min-width:640px;border-collapse:collapse}
+  #contributor-root .table thead,#declined-root .table thead{display:table-header-group}
+  #contributor-root .table tbody,#declined-root .table tbody{display:table-row-group}
+  #contributor-root .table tr,#declined-root .table tr{display:table-row;padding:0;border-top:0}
+  #contributor-root .table td,#declined-root .table td{display:table-cell;padding:10px 9px;white-space:nowrap}
+  #contributor-root .table td::before,#declined-root .table td::before{display:none!important;content:none!important}
+}
 </style>
 </head>
 <body>
