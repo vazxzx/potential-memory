@@ -9,6 +9,7 @@ A mobile-friendly dashboard with shared contribution records, bank confirmation 
 - **Balance:** Total Collected minus Total Expenses.
 - **Total Contributors:** confirmed contribution entries (each payment entry counts once).
 - **Expense Register:** date, description, department, required amount, paid amount, automatic Pending/Paid status, and a private Google Drive bill image.
+- **Contributors:** approved and pending contributions from connected sheets, plus manually entered records. Entries can be removed; removed sheet entries remain hidden after later syncs.
 
 Sheet rows marked `Paid` are imported as awaiting bank confirmation. Use **Review contributions** after checking the incoming credit in the council bank statement. Manually added contributions count immediately; enter them after confirming receipt. This app does not query Google Pay or verify UPI transaction IDs.
 
@@ -47,8 +48,11 @@ Publishing a tab makes its contents readable to anyone with the link. Connect on
 
 ## Shared storage and access
 
-Expenses, manual contributions, connected sources, imported contribution confirmations, and Drive file IDs are stored in D1. To connect the council's Google account, use **Connect Google Drive** in the expense form. The app requests the limited `drive.file` scope, creates a private `Council Finance Bills` folder, and uploads resized bill images there. Files are streamed through the signed-in API, so other council members do not need Drive access. The Google refresh token is encrypted in D1 using `COUNCIL_SESSION_SECRET`.
+Expenses, manual contributions, connected sources, imported contribution confirmations, removed contribution markers, and Drive file IDs are stored in D1. Expenses can be deleted from the register, and contributions can be removed from the Contributors page. The app syncs sheets once after page load; use **Refresh** to sync again on demand.
 
-For the production Pages project, set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` as secret environment variables. Add this exact Google OAuth redirect URI: `https://commonfund-council-ledger.pages.dev/api/drive/callback`. Apply the `0004_google_drive_uploads.sql` migration before deployment. Disconnecting a sheet stops future imports but keeps already imported entries in the ledger.
+To connect the council's Google account, use **Connect Google Drive** in the expense form. The app requests the limited `drive.file` scope, creates a private `Council Finance Bills` folder, and uploads resized bill images there. Files are streamed through the signed-in API, so other council members do not need Drive access. The Google refresh token is encrypted in D1 using `COUNCIL_SESSION_SECRET`.
+
+For the production Pages project, set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` as secret environment variables. Add this exact Google OAuth redirect URI: `https://commonfund-council-ledger.pages.dev/api/drive/callback`. Apply any unapplied migration before deploying. Disconnecting a sheet stops future imports but keeps already imported entries in the ledger.
 
 The earlier single-file prototype saved manual changes only in that browser. Its local browser entries do not automatically transfer to the shared Cloudflare database. Keep any records that need preserving before switching to the published dashboard.
+

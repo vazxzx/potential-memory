@@ -378,7 +378,7 @@ async function syncSource(db, source) {
 async function bootstrap(env) {
   const [sources, contributions, expenses, drive] = await Promise.all([
     env.DB.prepare("SELECT id, name, url, last_synced, sync_error FROM sources WHERE active=1 ORDER BY created_at").all(),
-    env.DB.prepare("SELECT c.id, c.origin, c.name, c.amount_cents, c.date, c.purpose, c.verified, s.name AS source_name FROM contributions c LEFT JOIN sources s ON s.id=c.source_id ORDER BY c.date DESC, c.created_at DESC").all(),
+    env.DB.prepare("SELECT c.id, c.origin, c.name, c.amount_cents, c.date, c.purpose, c.verified, c.created_at, s.name AS source_name FROM contributions c LEFT JOIN sources s ON s.id=c.source_id WHERE c.removed=0 ORDER BY c.date DESC, c.created_at DESC").all(),
     env.DB.prepare("SELECT expense_no, id, date, description, department, required_amount_cents, paid_amount_cents, bill_url, bill_drive_file_id, bill_name, bill_type, created_at, updated_at FROM expenses ORDER BY date DESC, created_at DESC").all(),
     driveConfig(env.DB)
   ]);
@@ -457,6 +457,12 @@ async function route(request, env) {
     await env.DB.prepare("UPDATE contributions SET verified=?, updated_at=? WHERE id=?").bind(body.verified === true ? 1 : 0, now(), id).run();
     return json({ ok: true, verified: body.verified === true ? 1 : 0 });
   }
+  if (parts.length === 2 && parts[0] === "contributions" && method === "DELETE") {
+    const id = decodeURIComponent(parts[1]);
+    const result = await env.DB.prepare("UPDATE contributions SET removed=1, updated_at=? WHERE id=? AND removed=0").bind(now(), id).run();
+    if (!result.meta.changes) return fail("Contribution not found.", 404);
+    return json({ ok: true, removed: true });
+  }
 
   if (parts.length === 1 && parts[0] === "expenses" && method === "POST") {
     const body = await bodyJson(request), date = String(body.date || ""), description = String(body.description || "").trim().slice(0, 180), department = String(body.department || "").trim().slice(0, 80), required = Number(body.required_amount_cents), paid = Number(body.paid_amount_cents), billUrl = validDriveBillUrl(body.bill_url);
@@ -475,6 +481,22 @@ async function route(request, env) {
       .bind(date, description, department, required, paid, billUrl, billUrl, now(), id).run();
     if (!result.meta.changes) return fail("Expense not found.", 404);
     return json({ id });
+  }
+  if (parts.length === 2 && parts[0] === "expenses" && method === "DELETE") {
+    const id = decodeURIComponent(parts[1]);
+    const expense = await env.DB.prepare("SELECT id, bill_drive_file_id FROM expenses WHERE id=?").bind(id).first();
+    if (!expense) return fail("Expense not found.", 404);
+    await env.DB.prepare("DELETE FROM expenses WHERE id=?").bind(id).run();
+    if (expense.bill_drive_file_id) {
+      try {
+        const config = await driveConfig(env.DB);
+        if (config) {
+          const accessToken = await googleAccessToken(env, config);
+          await fetch("https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(expense.bill_drive_file_id), { method: "DELETE", headers: { authorization: "Bearer " + accessToken } });
+        }
+      } catch { /* Keep expense deletion successful if Drive cleanup is unavailable. */ }
+    }
+    return json({ ok: true, deleted: true });
   }
   if (parts.length === 3 && parts[0] === "expenses" && parts[2] === "bill") {
     const id = decodeURIComponent(parts[1]);
@@ -512,3 +534,4 @@ export async function onRequest(context) {
     return fail(message, status);
   }
 }
+
