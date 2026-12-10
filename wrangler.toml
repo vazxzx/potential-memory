@@ -1,5 +1,4 @@
 name = "commonfund-council-ledger"
-account_id = "6a6c545ff467a9a7f1a90fdf188944f3"
 compatibility_date = "2026-12-01"
 pages_build_output_dir = "."
 
