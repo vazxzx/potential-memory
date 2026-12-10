@@ -1,11 +1,12 @@
 name = "commonfund-council-ledger"
+account_id = "6a6c545ff467a9a7f1a90fdf188944f3"
 compatibility_date = "2026-12-01"
 pages_build_output_dir = "."
 
 [[d1_databases]]
 binding = "DB"
 database_name = "commonfund-ledger"
-database_id = "00000000-0000-0000-0000-000000000001"
+database_id = "46ffdd00-fab4-4bd3-9533-0b91d427e2fd"
 migrations_dir = "migrations"
 
 [[r2_buckets]]
