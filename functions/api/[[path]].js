@@ -379,7 +379,10 @@ async function syncSource(db, source) {
       await db.prepare("UPDATE sources SET name=? WHERE id=?").bind(sheetTitle, source.id).run();
       source.name = sheetTitle;
     }
+    const ignored = await db.prepare("SELECT source_row_key FROM ignored_contributions WHERE source_id=?").bind(source.id).all();
+    const ignoredKeys = new Set(ignored.results.map(item => item.source_row_key));
     for (const row of rows) {
+      if (ignoredKeys.has(row.row_key)) continue;
       await db.prepare("INSERT INTO contributions (id, source_id, source_row_key, origin, name, amount_cents, date, purpose, verified, created_at, updated_at) VALUES (?, ?, ?, 'sheet', ?, ?, ?, '', 0, ?, ?) ON CONFLICT(source_id, source_row_key) DO UPDATE SET name=excluded.name, amount_cents=excluded.amount_cents, date=excluded.date, updated_at=excluded.updated_at")
         .bind(row.id, source.id, row.row_key, row.name, row.amount_cents, row.date, stamp, stamp).run();
     }
@@ -478,6 +481,18 @@ async function route(request, env) {
     if (Number(contribution.declined) === 1 || Number(contribution.removed) === 1) return fail("Restore this contribution before confirming it.", 409);
     await env.DB.prepare("UPDATE contributions SET verified=?, updated_at=? WHERE id=?").bind(body.verified === true ? 1 : 0, now(), id).run();
     return json({ ok: true, verified: body.verified === true ? 1 : 0 });
+  }
+  if (parts.length === 3 && parts[0] === "contributions" && parts[2] === "permanent" && method === "DELETE") {
+    const id = decodeURIComponent(parts[1]);
+    const contribution = await env.DB.prepare("SELECT source_id, source_row_key, declined FROM contributions WHERE id=?").bind(id).first();
+    if (!contribution) return fail("Contribution not found.", 404);
+    if (Number(contribution.declined) !== 1) return fail("Only declined contributions can be permanently deleted.", 409);
+    if (contribution.source_id && contribution.source_row_key) {
+      await env.DB.prepare("INSERT OR IGNORE INTO ignored_contributions (source_id, source_row_key, created_at) VALUES (?, ?, ?)")
+        .bind(contribution.source_id, contribution.source_row_key, now()).run();
+    }
+    await env.DB.prepare("DELETE FROM contributions WHERE id=?").bind(id).run();
+    return json({ ok: true, permanentlyDeleted: true });
   }
   if (parts.length === 2 && parts[0] === "contributions" && method === "DELETE") {
     const id = decodeURIComponent(parts[1]);
