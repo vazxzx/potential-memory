@@ -47,6 +47,28 @@ body{font-family:var(--font-ui)}
   #contributor-root .table td,#declined-root .table td{display:table-cell;padding:10px 9px;white-space:nowrap}
   #contributor-root .table td::before,#declined-root .table td::before{display:none!important;content:none!important}
 }
+@media(max-width:560px){
+  #expense-root .table{display:block;width:100%;min-width:0}
+  #expense-root .table thead{display:none}
+  #expense-root .table tbody{display:block}
+  #expense-root .table tr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-areas:"id actions" "date actions" "description description" "department department" "required paid" "status bill";gap:3px 12px;padding:12px 8px;border-top:1px solid var(--line)}
+  #expense-root .table td{display:block;min-width:0;padding:4px 6px;border:0;white-space:normal;text-align:left;align-self:center}
+  #expense-root .table td:nth-child(1){grid-area:id;color:#66728c;font-size:11px}
+  #expense-root .table td:nth-child(2){grid-area:date;color:var(--muted);font-size:10px}
+  #expense-root .table td:nth-child(3){grid-area:description;padding-top:7px;padding-bottom:5px}
+  #expense-root .table td:nth-child(3) .desc{font-size:14px;line-height:1.35;overflow-wrap:anywhere}
+  #expense-root .table td:nth-child(4){grid-area:department;color:var(--ink);font-size:12px}
+  #expense-root .table td:nth-child(4)::before,#expense-root .table td:nth-child(5)::before,#expense-root .table td:nth-child(6)::before{display:block;color:#929bb0;font-size:9px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;margin-bottom:3px}
+  #expense-root .table td:nth-child(4)::before{content:'Department'}
+  #expense-root .table td:nth-child(5){grid-area:required}
+  #expense-root .table td:nth-child(5)::before{content:'Required'}
+  #expense-root .table td:nth-child(6){grid-area:paid;text-align:right}
+  #expense-root .table td:nth-child(6)::before{content:'Paid'}
+  #expense-root .table td:nth-child(7){grid-area:status;justify-self:start}
+  #expense-root .table td:nth-child(8){grid-area:bill;justify-self:end;text-align:right}
+  #expense-root .table td:nth-child(9){grid-area:actions;display:flex;align-items:center;justify-content:flex-end;gap:5px;text-align:right;align-self:center}
+  #expense-root .table td:nth-child(9) .btn{padding:7px 8px;font-size:10px}
+}
 </style>
 </head>
 <body>
