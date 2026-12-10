@@ -469,12 +469,12 @@ async function route(request, env) {
     const body = await bodyJson(request), id = decodeURIComponent(parts[1]);
     const contribution = await env.DB.prepare("SELECT origin, verified, declined, removed FROM contributions WHERE id=?").bind(id).first();
     if (!contribution) return fail("Contribution not found.", 404);
-    if (contribution.origin !== "sheet") return fail("Only imported sheet contributions need bank confirmation.", 409);
     if (Object.prototype.hasOwnProperty.call(body, "declined")) {
-      if (Number(contribution.verified) === 1 || Number(contribution.removed) === 1) return fail("Only pending imported contributions can be declined or restored.", 409);
+      if (Number(contribution.removed) === 1) return fail("This contribution has been removed.", 409);
       await env.DB.prepare("UPDATE contributions SET declined=?, removed=0, updated_at=? WHERE id=?").bind(body.declined === true ? 1 : 0, now(), id).run();
       return json({ ok: true, declined: body.declined === true });
     }
+    if (contribution.origin !== "sheet") return fail("Only imported sheet contributions need bank confirmation.", 409);
     if (Number(contribution.declined) === 1 || Number(contribution.removed) === 1) return fail("Restore this contribution before confirming it.", 409);
     await env.DB.prepare("UPDATE contributions SET verified=?, updated_at=? WHERE id=?").bind(body.verified === true ? 1 : 0, now(), id).run();
     return json({ ok: true, verified: body.verified === true ? 1 : 0 });
