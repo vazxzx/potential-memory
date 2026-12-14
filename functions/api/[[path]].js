@@ -10,6 +10,18 @@ const json = (data, status = 200, extraHeaders = {}) => new Response(JSON.string
 const fail = (message, status = 400) => json({ error: message }, status);
 const now = () => new Date().toISOString();
 const uuid = () => crypto.randomUUID();
+function activityStatement(db, eventType, message, entityId = null, createdAt = now()) {
+  return db.prepare("INSERT INTO activity_logs (id, event_type, message, entity_id, created_at) VALUES (?, ?, ?, ?, ?)")
+    .bind(uuid(), eventType, String(message || "").slice(0, 500), entityId, createdAt);
+}
+async function logActivity(db, eventType, message, entityId = null) {
+  try { await activityStatement(db, eventType, message, entityId).run(); }
+  catch (error) { console.error("Activity log write failed:", error); }
+}
+async function runBatches(db, statements, batchSize = 40) {
+  for (let i = 0; i < statements.length; i += batchSize) await db.batch(statements.slice(i, i + batchSize));
+}
+const rupees = cents => "₹" + (Number(cents || 0) / 100).toFixed(2);
 
 function decodeBase64Url(value) {
   const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
@@ -229,6 +241,7 @@ async function finishGoogleConnect(request, env) {
   const encrypted = await encryptRefreshToken(env, refreshToken);
   await env.DB.prepare("INSERT INTO google_drive_config (id, refresh_token_ciphertext, refresh_token_iv, folder_id, connected_at) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET refresh_token_ciphertext=excluded.refresh_token_ciphertext, refresh_token_iv=excluded.refresh_token_iv, folder_id=excluded.folder_id, connected_at=excluded.connected_at")
     .bind(encrypted.ciphertext, encrypted.iv, folderId, now()).run();
+  await logActivity(env.DB, "drive_connected", "Google Drive connected for bill storage.");
   return Response.redirect(new URL("/?drive=connected", request.url), 303);
 }
 
@@ -254,6 +267,7 @@ async function uploadDriveBill(db, env, expense, file) {
   if (!response.ok || !uploaded.id) return fail("Google Drive could not save the bill image. Check the Drive connection and storage quota.", 502);
   await db.prepare("UPDATE expenses SET bill_drive_file_id=?, bill_name=?, bill_type=?, bill_url=NULL, updated_at=? WHERE id=?")
     .bind(uploaded.id, String(uploaded.name || file.name || "bill image").slice(0, 180), String(uploaded.mimeType || file.type), now(), expense.id).run();
+  await logActivity(db, "bill_uploaded", (expense.bill_drive_file_id ? "Bill image replaced for expense: " : "Bill image added to expense: ") + expense.description, expense.id);
   if (expense.bill_drive_file_id) {
     await fetch("https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(expense.bill_drive_file_id), { method: "DELETE", headers: { authorization: "Bearer " + accessToken } }).catch(() => {});
   }
@@ -379,13 +393,14 @@ async function syncSource(db, source) {
     const titlePromise = /^(?:Council response sheet|Google Sheet(?: \d+)?)$/i.test(String(source.name || "")) ? readSheetTitle(source).catch(() => "") : Promise.resolve("");
     const [rows, sheetTitle] = await Promise.all([readSheet(source), titlePromise]);
     const stamp = now();
+    const statements = [];
     if (sheetTitle && sheetTitle !== source.name) {
-      await db.prepare("UPDATE sources SET name=? WHERE id=?").bind(sheetTitle, source.id).run();
+      statements.push(db.prepare("UPDATE sources SET name=? WHERE id=?").bind(sheetTitle, source.id));
       source.name = sheetTitle;
     }
     const [ignored, existing] = await Promise.all([
       db.prepare("SELECT source_row_key, source_identity_key FROM ignored_contributions WHERE source_id=?").bind(source.id).all(),
-      db.prepare("SELECT id, source_row_key, source_identity_key, name, date FROM contributions WHERE source_id=? AND origin='sheet' ORDER BY created_at, id").bind(source.id).all()
+      db.prepare("SELECT id, source_row_key, source_identity_key, name, date, amount_cents FROM contributions WHERE source_id=? AND origin='sheet' ORDER BY created_at, id").bind(source.id).all()
     ]);
     const ignoredKeys = new Set(ignored.results.flatMap(item => [item.source_row_key, item.source_identity_key].filter(Boolean)));
     const currentKeys = new Set(rows.map(row => row.row_key));
@@ -402,26 +417,33 @@ async function syncSource(db, source) {
       if (ignoredKeys.has(row.row_key) || ignoredKeys.has(row.legacy_row_key)) continue;
       const existingRow = existingByKey.get(row.row_key);
       if (existingRow) {
-        await db.prepare("UPDATE contributions SET name=?, amount_cents=?, date=?, source_identity_key=?, updated_at=? WHERE id=?")
-          .bind(row.name, row.amount_cents, row.date, row.identity_key, stamp, existingRow.id).run();
+        const changed = existingRow.name !== row.name || String(existingRow.date) !== String(row.date) || Number(existingRow.amount_cents) !== Number(row.amount_cents);
+        statements.push(db.prepare("UPDATE contributions SET name=?, amount_cents=?, date=?, source_identity_key=?, updated_at=? WHERE id=?")
+          .bind(row.name, row.amount_cents, row.date, row.identity_key, stamp, existingRow.id));
+        if (changed) statements.push(activityStatement(db, "sheet_contribution_updated", "Sheet contribution updated: " + row.name + " · " + rupees(row.amount_cents) + " · " + source.name, existingRow.id, stamp));
         continue;
       }
       const candidateKey = String(row.date || "") + "|" + norm(row.name);
       const candidates = legacyCandidates.get(candidateKey) || [];
       const legacy = candidates.shift();
       if (legacy) {
-        await db.prepare("UPDATE contributions SET source_row_key=?, source_identity_key=?, name=?, amount_cents=?, date=?, updated_at=? WHERE id=?")
-          .bind(row.row_key, row.identity_key, row.name, row.amount_cents, row.date, stamp, legacy.id).run();
+        const amountChanged = Number(legacy.amount_cents) !== Number(row.amount_cents);
+        statements.push(db.prepare("UPDATE contributions SET source_row_key=?, source_identity_key=?, name=?, amount_cents=?, date=?, updated_at=? WHERE id=?")
+          .bind(row.row_key, row.identity_key, row.name, row.amount_cents, row.date, stamp, legacy.id));
         existingByKey.set(row.row_key, legacy);
+        if (amountChanged) statements.push(activityStatement(db, "sheet_contribution_updated", "Sheet contribution amount updated: " + row.name + " · " + rupees(legacy.amount_cents) + " → " + rupees(row.amount_cents) + " · " + source.name, legacy.id, stamp));
       } else {
-        await db.prepare("INSERT INTO contributions (id, source_id, source_row_key, source_identity_key, origin, name, amount_cents, date, purpose, verified, created_at, updated_at) VALUES (?, ?, ?, ?, 'sheet', ?, ?, ?, '', 0, ?, ?) ON CONFLICT(source_id, source_row_key) DO UPDATE SET name=excluded.name, amount_cents=excluded.amount_cents, date=excluded.date, source_identity_key=excluded.source_identity_key, updated_at=excluded.updated_at")
-          .bind(row.id, source.id, row.row_key, row.identity_key, row.name, row.amount_cents, row.date, stamp, stamp).run();
+        statements.push(db.prepare("INSERT INTO contributions (id, source_id, source_row_key, source_identity_key, origin, name, amount_cents, date, purpose, verified, created_at, updated_at) VALUES (?, ?, ?, ?, 'sheet', ?, ?, ?, '', 0, ?, ?) ON CONFLICT(source_id, source_row_key) DO UPDATE SET name=excluded.name, amount_cents=excluded.amount_cents, date=excluded.date, source_identity_key=excluded.source_identity_key, updated_at=excluded.updated_at")
+          .bind(row.id, source.id, row.row_key, row.identity_key, row.name, row.amount_cents, row.date, stamp, stamp));
+        statements.push(activityStatement(db, "sheet_contribution_imported", "Contribution imported from " + source.name + ": " + row.name + " · " + rupees(row.amount_cents), row.id, stamp));
       }
     }
-    await db.prepare("UPDATE sources SET last_synced=?, sync_error=NULL WHERE id=?").bind(stamp, source.id).run();
+    statements.push(db.prepare("UPDATE sources SET last_synced=?, sync_error=NULL WHERE id=?").bind(stamp, source.id));
+    await runBatches(db, statements);
     return { id: source.id, count: rows.length, error: null };
   } catch (error) {
     await db.prepare("UPDATE sources SET sync_error=? WHERE id=?").bind(String(error.message || "Sheet sync failed").slice(0, 400), source.id).run();
+    await logActivity(db, "sheet_sync_failed", "Sheet sync failed for " + source.name + ": " + String(error.message || "Unknown error"), source.id);
     return { id: source.id, count: 0, error: String(error.message || "Sheet sync failed") };
   }
 }
@@ -460,6 +482,15 @@ async function route(request, env) {
   const url = new URL(request.url);
   const parts = url.pathname.split("/").filter(Boolean).slice(1);
   const method = request.method.toUpperCase();
+  if (parts.length === 1 && parts[0] === "logs" && method === "GET") {
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit")) || 100));
+    const beforeTime = url.searchParams.get("beforeTime"), beforeId = url.searchParams.get("beforeId");
+    const result = beforeTime && beforeId
+      ? await env.DB.prepare("SELECT id, event_type, message, entity_id, created_at FROM activity_logs WHERE created_at<? OR (created_at=? AND id<?) ORDER BY created_at DESC, id DESC LIMIT ?").bind(beforeTime, beforeTime, beforeId, limit).all()
+      : await env.DB.prepare("SELECT id, event_type, message, entity_id, created_at FROM activity_logs ORDER BY created_at DESC, id DESC LIMIT ?").bind(limit).all();
+    const entries = result.results || [], last = entries[entries.length - 1];
+    return json({ entries, hasMore: entries.length === limit, cursor: last ? { beforeTime: last.created_at, beforeId: last.id } : null });
+  }
   if (parts.length === 1 && parts[0] === "bootstrap" && method === "GET") return bootstrap(env);
   if (parts.length === 2 && parts[0] === "drive" && parts[1] === "connect" && method === "POST") return startGoogleConnect(request, env);
   if (parts.length === 2 && parts[0] === "drive" && parts[1] === "callback" && method === "GET") return finishGoogleConnect(request, env);
@@ -483,10 +514,13 @@ async function route(request, env) {
       .bind(parsed.id, parsed.sheetId, parsed.gid, name, parsed.url, now()).run();
     const source = await env.DB.prepare("SELECT * FROM sources WHERE id=?").bind(parsed.id).first();
     const result = await syncSource(env.DB, source);
+    await logActivity(env.DB, "sheet_connected", "Sheet connected: " + source.name, source.id);
     return json({ id: parsed.id, sync: result }, result.error ? 207 : 201);
   }
   if (parts.length === 2 && parts[0] === "sources" && method === "DELETE") {
-    await env.DB.prepare("UPDATE sources SET active=0 WHERE id=?").bind(decodeURIComponent(parts[1])).run();
+    const id = decodeURIComponent(parts[1]), source = await env.DB.prepare("SELECT name FROM sources WHERE id=? AND active=1").bind(id).first();
+    await env.DB.prepare("UPDATE sources SET active=0 WHERE id=?").bind(id).run();
+    if (source) await logActivity(env.DB, "sheet_disconnected", "Sheet disconnected: " + source.name, id);
     return json({ ok: true, historyKept: true });
   }
 
@@ -498,25 +532,32 @@ async function route(request, env) {
     const id = uuid(), stamp = now(), purpose = String(body.purpose || "").trim().slice(0, 160);
     await env.DB.prepare("INSERT INTO contributions (id, origin, name, amount_cents, date, purpose, verified, created_at, updated_at) VALUES (?, 'manual', ?, ?, ?, ?, 1, ?, ?)")
       .bind(id, name, amount, date, purpose, stamp, stamp).run();
+    await logActivity(env.DB, "contribution_added", "Manual contribution added: " + name + " · " + rupees(amount), id);
     return json({ id, verified: 1 }, 201);
   }
   if (parts.length === 2 && parts[0] === "contributions" && method === "PATCH") {
     const body = await bodyJson(request), id = decodeURIComponent(parts[1]);
-    const contribution = await env.DB.prepare("SELECT origin, verified, declined, removed FROM contributions WHERE id=?").bind(id).first();
+    const contribution = await env.DB.prepare("SELECT origin, name, amount_cents, verified, declined, removed FROM contributions WHERE id=?").bind(id).first();
     if (!contribution) return fail("Contribution not found.", 404);
     if (Object.prototype.hasOwnProperty.call(body, "declined")) {
       if (Number(contribution.removed) === 1) return fail("This contribution has been removed.", 409);
-      await env.DB.prepare("UPDATE contributions SET declined=?, removed=0, updated_at=? WHERE id=?").bind(body.declined === true ? 1 : 0, now(), id).run();
+      const declined = body.declined === true ? 1 : 0;
+      if (Number(contribution.declined) === declined) return json({ ok: true, declined: declined === 1 });
+      await env.DB.prepare("UPDATE contributions SET declined=?, removed=0, updated_at=? WHERE id=?").bind(declined, now(), id).run();
+      await logActivity(env.DB, declined ? "contribution_declined" : "contribution_restored", (declined ? "Contribution declined: " : "Contribution returned to review: ") + contribution.name + " · " + rupees(contribution.amount_cents), id);
       return json({ ok: true, declined: body.declined === true });
     }
     if (contribution.origin !== "sheet") return fail("Only imported sheet contributions need bank confirmation.", 409);
     if (Number(contribution.declined) === 1 || Number(contribution.removed) === 1) return fail("Restore this contribution before confirming it.", 409);
-    await env.DB.prepare("UPDATE contributions SET verified=?, updated_at=? WHERE id=?").bind(body.verified === true ? 1 : 0, now(), id).run();
+    const verified = body.verified === true ? 1 : 0;
+    if (Number(contribution.verified) === verified) return json({ ok: true, verified });
+    await env.DB.prepare("UPDATE contributions SET verified=?, updated_at=? WHERE id=?").bind(verified, now(), id).run();
+    await logActivity(env.DB, verified ? "contribution_approved" : "contribution_unapproved", (verified ? "Contribution approved: " : "Contribution approval reversed: ") + contribution.name + " · " + rupees(contribution.amount_cents), id);
     return json({ ok: true, verified: body.verified === true ? 1 : 0 });
   }
   if (parts.length === 3 && parts[0] === "contributions" && parts[2] === "permanent" && method === "DELETE") {
     const id = decodeURIComponent(parts[1]);
-    const contribution = await env.DB.prepare("SELECT source_id, source_row_key, source_identity_key, declined FROM contributions WHERE id=?").bind(id).first();
+    const contribution = await env.DB.prepare("SELECT source_id, source_row_key, source_identity_key, name, amount_cents, declined FROM contributions WHERE id=?").bind(id).first();
     if (!contribution) return fail("Contribution not found.", 404);
     if (Number(contribution.declined) !== 1) return fail("Only declined contributions can be permanently deleted.", 409);
     if (contribution.source_id && contribution.source_row_key) {
@@ -524,12 +565,15 @@ async function route(request, env) {
         .bind(contribution.source_id, contribution.source_row_key, contribution.source_identity_key, now()).run();
     }
     await env.DB.prepare("DELETE FROM contributions WHERE id=?").bind(id).run();
+    await logActivity(env.DB, "contribution_deleted_forever", "Declined contribution permanently deleted: " + contribution.name + " · " + rupees(contribution.amount_cents), id);
     return json({ ok: true, permanentlyDeleted: true });
   }
   if (parts.length === 2 && parts[0] === "contributions" && method === "DELETE") {
     const id = decodeURIComponent(parts[1]);
+    const contribution = await env.DB.prepare("SELECT name, amount_cents FROM contributions WHERE id=? AND removed=0").bind(id).first();
     const result = await env.DB.prepare("UPDATE contributions SET removed=1, updated_at=? WHERE id=? AND removed=0").bind(now(), id).run();
     if (!result.meta.changes) return fail("Contribution not found.", 404);
+    if (contribution) await logActivity(env.DB, "contribution_removed", "Contribution removed from register: " + contribution.name + " · " + rupees(contribution.amount_cents), id);
     return json({ ok: true, removed: true });
   }
 
@@ -537,24 +581,30 @@ async function route(request, env) {
     const body = await bodyJson(request), date = String(body.date || ""), description = String(body.description || "").trim().slice(0, 180), department = String(body.department || "").trim().slice(0, 80), required = Number(body.required_amount_cents), paid = Number(body.paid_amount_cents), billUrl = validDriveBillUrl(body.bill_url);
     if (!validDate(date) || !description || !department) return fail("Date, description, and department are required.");
     if (!Number.isSafeInteger(required) || required <= 0 || !Number.isSafeInteger(paid) || paid < 0) return fail("Enter valid amount required and amount paid values.");
-    const id = uuid(), stamp = now();
-    await env.DB.prepare("INSERT INTO expenses (id, date, description, department, required_amount_cents, paid_amount_cents, bill_url, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .bind(id, date, description, department, required, paid, billUrl, stamp, stamp).run();
-    return json({ id }, 201);
+    const id = uuid(), stamp = now(), requestKey = String(body.request_key || uuid()).slice(0, 80);
+    const result = await env.DB.prepare("INSERT INTO expenses (id, request_key, date, description, department, required_amount_cents, paid_amount_cents, bill_url, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_key) DO NOTHING")
+      .bind(id, requestKey, date, description, department, required, paid, billUrl, stamp, stamp).run();
+    const saved = await env.DB.prepare("SELECT id FROM expenses WHERE request_key=?").bind(requestKey).first();
+    if (result.meta.changes) await logActivity(env.DB, "expense_added", "Expense added: " + description + " · " + department + " · " + rupees(required) + " required, " + rupees(paid) + " paid", id);
+    return json({ id: saved?.id || id }, result.meta.changes ? 201 : 200);
   }
   if (parts.length === 2 && parts[0] === "expenses" && method === "PUT") {
     const body = await bodyJson(request), id = decodeURIComponent(parts[1]), date = String(body.date || ""), description = String(body.description || "").trim().slice(0, 180), department = String(body.department || "").trim().slice(0, 80), required = Number(body.required_amount_cents), paid = Number(body.paid_amount_cents), billUrl = validDriveBillUrl(body.bill_url);
     if (!validDate(date) || !description || !department) return fail("Date, description, and department are required.");
     if (!Number.isSafeInteger(required) || required <= 0 || !Number.isSafeInteger(paid) || paid < 0) return fail("Enter valid amount required and amount paid values.");
+    const before = await env.DB.prepare("SELECT description, department, date, required_amount_cents, paid_amount_cents FROM expenses WHERE id=?").bind(id).first();
+    if (!before) return fail("Expense not found.", 404);
     const result = await env.DB.prepare("UPDATE expenses SET date=?, description=?, department=?, required_amount_cents=?, paid_amount_cents=?, bill_url=?, bill_drive_file_id=CASE WHEN ?!='' THEN NULL ELSE bill_drive_file_id END, updated_at=? WHERE id=?")
       .bind(date, description, department, required, paid, billUrl, billUrl, now(), id).run();
     if (!result.meta.changes) return fail("Expense not found.", 404);
+    await logActivity(env.DB, "expense_updated", "Expense updated: " + description + " · required " + rupees(before.required_amount_cents) + " → " + rupees(required) + ", paid " + rupees(before.paid_amount_cents) + " → " + rupees(paid), id);
     return json({ id });
   }
   if (parts.length === 2 && parts[0] === "expenses" && method === "DELETE") {
     const id = decodeURIComponent(parts[1]);
-    const expense = await env.DB.prepare("SELECT id, bill_drive_file_id FROM expenses WHERE id=?").bind(id).first();
+    const expense = await env.DB.prepare("SELECT id, description, department, required_amount_cents, paid_amount_cents, bill_drive_file_id FROM expenses WHERE id=?").bind(id).first();
     if (!expense) return fail("Expense not found.", 404);
+    await logActivity(env.DB, "expense_deleted", "Expense deleted: " + expense.description + " · " + expense.department + " · " + rupees(expense.required_amount_cents) + " required, " + rupees(expense.paid_amount_cents) + " paid", id);
     await env.DB.prepare("DELETE FROM expenses WHERE id=?").bind(id).run();
     if (expense.bill_drive_file_id) {
       try {
@@ -569,7 +619,7 @@ async function route(request, env) {
   }
   if (parts.length === 3 && parts[0] === "expenses" && parts[2] === "bill") {
     const id = decodeURIComponent(parts[1]);
-    const expense = await env.DB.prepare("SELECT id, bill_url, bill_drive_file_id, bill_name, bill_type FROM expenses WHERE id=?").bind(id).first();
+    const expense = await env.DB.prepare("SELECT id, description, bill_url, bill_drive_file_id, bill_name, bill_type FROM expenses WHERE id=?").bind(id).first();
     if (!expense) return fail("Expense not found.", 404);
     if (method === "POST") {
       const form = await request.formData();
