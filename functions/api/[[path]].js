@@ -337,7 +337,7 @@ async function readSheet(source) {
     fixedAmount = match ? Number(match[1].replace(/,/g, "")) : 0;
   }
   if (amountI < 0 && !fixedAmount) throw new Error("No amount column found. Add an amount column or put a fixed rupee amount in the payment question header.");
-  const occurrences = new Map(), output = [];
+  const occurrences = new Map(), stableOccurrences = new Map(), output = [];
   for (let index = 0; index < rows.length; index++) {
     const row = rows[index];
     const response = fixedI >= 0 ? String(row[fixedI] || "").trim() : responseI >= 0 ? String(row[responseI] || "").trim() : "";
@@ -349,12 +349,16 @@ async function readSheet(source) {
     const date = dateValue(dateI >= 0 ? row[dateI] : "");
     const roll = rollI >= 0 ? String(row[rollI] || "").trim() : "";
     const cents = Math.round(amount * 100);
-    const identity = [date, norm(name), cents, norm(roll)].join("|");
-    const occurrence = occurrences.get(identity) || 0;
-    occurrences.set(identity, occurrence + 1);
-    const rowKey = await rowHash(source.id + "|" + identity + "|" + occurrence);
-    const id = "sheet-" + await rowHash(source.id + "|" + rowKey);
-    output.push({ id, row_key: rowKey, name, amount_cents: cents, date });
+    const legacyIdentity = [date, norm(name), cents, norm(roll)].join("|");
+    const legacyOccurrence = occurrences.get(legacyIdentity) || 0;
+    occurrences.set(legacyIdentity, legacyOccurrence + 1);
+    const legacyRowKey = await rowHash(source.id + "|" + legacyIdentity + "|" + legacyOccurrence);
+    const stableIdentity = [dateI >= 0 ? String(row[dateI] || "").trim() : date, norm(name), norm(roll)].join("|");
+    const stableOccurrence = stableOccurrences.get(stableIdentity) || 0;
+    stableOccurrences.set(stableIdentity, stableOccurrence + 1);
+    const identityKey = await rowHash(source.id + "|" + stableIdentity + "|" + stableOccurrence);
+    const id = "sheet-" + identityKey;
+    output.push({ id, row_key: identityKey, identity_key: identityKey, legacy_row_key: legacyRowKey, name, amount_cents: cents, date });
   }
   return output;
 }
@@ -379,12 +383,40 @@ async function syncSource(db, source) {
       await db.prepare("UPDATE sources SET name=? WHERE id=?").bind(sheetTitle, source.id).run();
       source.name = sheetTitle;
     }
-    const ignored = await db.prepare("SELECT source_row_key FROM ignored_contributions WHERE source_id=?").bind(source.id).all();
-    const ignoredKeys = new Set(ignored.results.map(item => item.source_row_key));
+    const [ignored, existing] = await Promise.all([
+      db.prepare("SELECT source_row_key, source_identity_key FROM ignored_contributions WHERE source_id=?").bind(source.id).all(),
+      db.prepare("SELECT id, source_row_key, source_identity_key, name, date FROM contributions WHERE source_id=? AND origin='sheet' ORDER BY created_at, id").bind(source.id).all()
+    ]);
+    const ignoredKeys = new Set(ignored.results.flatMap(item => [item.source_row_key, item.source_identity_key].filter(Boolean)));
+    const currentKeys = new Set(rows.map(row => row.row_key));
+    const existingByKey = new Map(existing.results.filter(item => item.source_row_key).map(item => [item.source_row_key, item]));
+    const legacyCandidates = new Map();
+    for (const item of existing.results) {
+      if (currentKeys.has(item.source_row_key) || ignoredKeys.has(item.source_row_key) || ignoredKeys.has(item.source_identity_key)) continue;
+      const key = String(item.date || "") + "|" + norm(item.name);
+      const list = legacyCandidates.get(key) || [];
+      list.push(item);
+      legacyCandidates.set(key, list);
+    }
     for (const row of rows) {
-      if (ignoredKeys.has(row.row_key)) continue;
-      await db.prepare("INSERT INTO contributions (id, source_id, source_row_key, origin, name, amount_cents, date, purpose, verified, created_at, updated_at) VALUES (?, ?, ?, 'sheet', ?, ?, ?, '', 0, ?, ?) ON CONFLICT(source_id, source_row_key) DO UPDATE SET name=excluded.name, amount_cents=excluded.amount_cents, date=excluded.date, updated_at=excluded.updated_at")
-        .bind(row.id, source.id, row.row_key, row.name, row.amount_cents, row.date, stamp, stamp).run();
+      if (ignoredKeys.has(row.row_key) || ignoredKeys.has(row.legacy_row_key)) continue;
+      const existingRow = existingByKey.get(row.row_key);
+      if (existingRow) {
+        await db.prepare("UPDATE contributions SET name=?, amount_cents=?, date=?, source_identity_key=?, updated_at=? WHERE id=?")
+          .bind(row.name, row.amount_cents, row.date, row.identity_key, stamp, existingRow.id).run();
+        continue;
+      }
+      const candidateKey = String(row.date || "") + "|" + norm(row.name);
+      const candidates = legacyCandidates.get(candidateKey) || [];
+      const legacy = candidates.shift();
+      if (legacy) {
+        await db.prepare("UPDATE contributions SET source_row_key=?, source_identity_key=?, name=?, amount_cents=?, date=?, updated_at=? WHERE id=?")
+          .bind(row.row_key, row.identity_key, row.name, row.amount_cents, row.date, stamp, legacy.id).run();
+        existingByKey.set(row.row_key, legacy);
+      } else {
+        await db.prepare("INSERT INTO contributions (id, source_id, source_row_key, source_identity_key, origin, name, amount_cents, date, purpose, verified, created_at, updated_at) VALUES (?, ?, ?, ?, 'sheet', ?, ?, ?, '', 0, ?, ?) ON CONFLICT(source_id, source_row_key) DO UPDATE SET name=excluded.name, amount_cents=excluded.amount_cents, date=excluded.date, source_identity_key=excluded.source_identity_key, updated_at=excluded.updated_at")
+          .bind(row.id, source.id, row.row_key, row.identity_key, row.name, row.amount_cents, row.date, stamp, stamp).run();
+      }
     }
     await db.prepare("UPDATE sources SET last_synced=?, sync_error=NULL WHERE id=?").bind(stamp, source.id).run();
     return { id: source.id, count: rows.length, error: null };
@@ -484,12 +516,12 @@ async function route(request, env) {
   }
   if (parts.length === 3 && parts[0] === "contributions" && parts[2] === "permanent" && method === "DELETE") {
     const id = decodeURIComponent(parts[1]);
-    const contribution = await env.DB.prepare("SELECT source_id, source_row_key, declined FROM contributions WHERE id=?").bind(id).first();
+    const contribution = await env.DB.prepare("SELECT source_id, source_row_key, source_identity_key, declined FROM contributions WHERE id=?").bind(id).first();
     if (!contribution) return fail("Contribution not found.", 404);
     if (Number(contribution.declined) !== 1) return fail("Only declined contributions can be permanently deleted.", 409);
     if (contribution.source_id && contribution.source_row_key) {
-      await env.DB.prepare("INSERT OR IGNORE INTO ignored_contributions (source_id, source_row_key, created_at) VALUES (?, ?, ?)")
-        .bind(contribution.source_id, contribution.source_row_key, now()).run();
+      await env.DB.prepare("INSERT OR IGNORE INTO ignored_contributions (source_id, source_row_key, source_identity_key, created_at) VALUES (?, ?, ?, ?)")
+        .bind(contribution.source_id, contribution.source_row_key, contribution.source_identity_key, now()).run();
     }
     await env.DB.prepare("DELETE FROM contributions WHERE id=?").bind(id).run();
     return json({ ok: true, permanentlyDeleted: true });
