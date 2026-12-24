@@ -400,7 +400,7 @@ async function syncSource(db, source) {
     }
     const [ignored, existing] = await Promise.all([
       db.prepare("SELECT source_row_key, source_identity_key FROM ignored_contributions WHERE source_id=?").bind(source.id).all(),
-      db.prepare("SELECT id, source_row_key, source_identity_key, name, date, amount_cents FROM contributions WHERE source_id=? AND origin='sheet' ORDER BY created_at, id").bind(source.id).all()
+      db.prepare("SELECT id, source_row_key, source_identity_key, name, date, amount_cents, amount_override_cents FROM contributions WHERE source_id=? AND origin='sheet' ORDER BY created_at, id").bind(source.id).all()
     ]);
     const ignoredKeys = new Set(ignored.results.flatMap(item => [item.source_row_key, item.source_identity_key].filter(Boolean)));
     const currentKeys = new Set(rows.map(row => row.row_key));
@@ -417,23 +417,26 @@ async function syncSource(db, source) {
       if (ignoredKeys.has(row.row_key) || ignoredKeys.has(row.legacy_row_key)) continue;
       const existingRow = existingByKey.get(row.row_key);
       if (existingRow) {
-        const changed = existingRow.name !== row.name || String(existingRow.date) !== String(row.date) || Number(existingRow.amount_cents) !== Number(row.amount_cents);
+        const amountChanged = existingRow.amount_override_cents == null && Number(existingRow.amount_cents) !== Number(row.amount_cents);
+        const changed = existingRow.name !== row.name || String(existingRow.date) !== String(row.date) || amountChanged;
+        const syncedAmount = existingRow.amount_override_cents == null ? row.amount_cents : Number(existingRow.amount_override_cents);
         statements.push(db.prepare("UPDATE contributions SET name=?, amount_cents=?, date=?, source_identity_key=?, updated_at=? WHERE id=?")
-          .bind(row.name, row.amount_cents, row.date, row.identity_key, stamp, existingRow.id));
-        if (changed) statements.push(activityStatement(db, "sheet_contribution_updated", "Sheet contribution updated: " + row.name + " · " + rupees(row.amount_cents) + " · " + source.name, existingRow.id, stamp));
+          .bind(row.name, syncedAmount, row.date, row.identity_key, stamp, existingRow.id));
+        if (changed) statements.push(activityStatement(db, "sheet_contribution_updated", "Sheet contribution updated: " + row.name + (amountChanged ? " · " + rupees(row.amount_cents) : "") + " · " + source.name, existingRow.id, stamp));
         continue;
       }
       const candidateKey = String(row.date || "") + "|" + norm(row.name);
       const candidates = legacyCandidates.get(candidateKey) || [];
       const legacy = candidates.shift();
       if (legacy) {
-        const amountChanged = Number(legacy.amount_cents) !== Number(row.amount_cents);
+        const amountChanged = legacy.amount_override_cents == null && Number(legacy.amount_cents) !== Number(row.amount_cents);
+        const syncedAmount = legacy.amount_override_cents == null ? row.amount_cents : Number(legacy.amount_override_cents);
         statements.push(db.prepare("UPDATE contributions SET source_row_key=?, source_identity_key=?, name=?, amount_cents=?, date=?, updated_at=? WHERE id=?")
-          .bind(row.row_key, row.identity_key, row.name, row.amount_cents, row.date, stamp, legacy.id));
+          .bind(row.row_key, row.identity_key, row.name, syncedAmount, row.date, stamp, legacy.id));
         existingByKey.set(row.row_key, legacy);
         if (amountChanged) statements.push(activityStatement(db, "sheet_contribution_updated", "Sheet contribution amount updated: " + row.name + " · " + rupees(legacy.amount_cents) + " → " + rupees(row.amount_cents) + " · " + source.name, legacy.id, stamp));
       } else {
-        statements.push(db.prepare("INSERT INTO contributions (id, source_id, source_row_key, source_identity_key, origin, name, amount_cents, date, purpose, verified, created_at, updated_at) VALUES (?, ?, ?, ?, 'sheet', ?, ?, ?, '', 0, ?, ?) ON CONFLICT(source_id, source_row_key) DO UPDATE SET name=excluded.name, amount_cents=excluded.amount_cents, date=excluded.date, source_identity_key=excluded.source_identity_key, updated_at=excluded.updated_at")
+        statements.push(db.prepare("INSERT INTO contributions (id, source_id, source_row_key, source_identity_key, origin, name, amount_cents, date, purpose, verified, created_at, updated_at) VALUES (?, ?, ?, ?, 'sheet', ?, ?, ?, '', 0, ?, ?) ON CONFLICT(source_id, source_row_key) DO UPDATE SET name=excluded.name, amount_cents=COALESCE(contributions.amount_override_cents, excluded.amount_cents), date=excluded.date, source_identity_key=excluded.source_identity_key, updated_at=excluded.updated_at")
           .bind(row.id, source.id, row.row_key, row.identity_key, row.name, row.amount_cents, row.date, stamp, stamp));
         statements.push(activityStatement(db, "sheet_contribution_imported", "Contribution imported from " + source.name + ": " + row.name + " · " + rupees(row.amount_cents), row.id, stamp));
       }
@@ -539,6 +542,16 @@ async function route(request, env) {
     const body = await bodyJson(request), id = decodeURIComponent(parts[1]);
     const contribution = await env.DB.prepare("SELECT origin, name, amount_cents, verified, declined, removed FROM contributions WHERE id=?").bind(id).first();
     if (!contribution) return fail("Contribution not found.", 404);
+    if (Object.prototype.hasOwnProperty.call(body, "amount_cents")) {
+      if (Number(contribution.verified) !== 1 || Number(contribution.declined) === 1 || Number(contribution.removed) === 1) return fail("Only an approved contribution can have its amount edited.", 409);
+      const amount = Number(body.amount_cents);
+      if (!Number.isSafeInteger(amount) || amount <= 0) return fail("Enter a valid contribution amount.");
+      if (amount === Number(contribution.amount_cents)) return json({ ok: true, amount_cents: amount });
+      await env.DB.prepare("UPDATE contributions SET amount_cents=?, amount_override_cents=?, updated_at=? WHERE id=?")
+        .bind(amount, amount, now(), id).run();
+      await logActivity(env.DB, "contribution_amount_edited", "Approved contribution amount edited: " + contribution.name + " · " + rupees(contribution.amount_cents) + " → " + rupees(amount), id);
+      return json({ ok: true, amount_cents: amount });
+    }
     if (Object.prototype.hasOwnProperty.call(body, "declined")) {
       if (Number(contribution.removed) === 1) return fail("This contribution has been removed.", 409);
       const declined = body.declined === true ? 1 : 0;
